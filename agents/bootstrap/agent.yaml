@@ -1,0 +1,6 @@
+# Agent pack: see agents/README.md
+name: bootstrap
+description: "Scaffolds a new project or onboards an existing repo (.agents/project.yaml, skills, conventions)."
+status: ready
+# Stacks this agent works with ("any" = stack-neutral; project skills add the stack details).
+stacks: [any]

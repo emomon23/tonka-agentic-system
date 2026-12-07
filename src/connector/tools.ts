@@ -1,0 +1,819 @@
+import { createHash } from 'node:crypto'
+import { changeTags, type Story, type Tracker, type TrackerProject } from '../tracker/types.js'
+import { escapeHtml } from '../util/html.js'
+import { stripHtml } from '../bootstrap/index.js'
+import { TAGS } from '../orchestrator/state.js'
+import {
+  describeTriggers,
+  effectiveTriggers,
+  isDefaultTriggers,
+  newStoryFields,
+  nextStepHint,
+  projectTriggersSchema,
+  type ArchitectOn,
+  type BuildOn,
+  type ProjectTriggers,
+} from '../project/triggers.js'
+import { slugify } from '../router/registry.js'
+import { CREATE_REPO_TAG, NO_REPO_TAG } from '../router/index.js'
+import { isGdriveId, type DocRef, type GdriveTracker } from '../gdrive/tracker.js'
+import type { DemoTarget } from '../demo/purge.js'
+import { playbooksFor, type Playbook } from '../playbooks.js'
+import { noAccess, NO_PROJECT_ACCESS, normEmail, type ConnectorStore, type Role, type User } from './store.js'
+import { brand } from '../brand.js'
+
+// The Claude connector's tools as plain functions: every call re-checks the caller
+// against the users table (so removals take effect on the next call), resolves the
+// project only among the caller's granted projects, and is audited.
+
+export class ToolError extends Error {}
+
+export interface ConnectorDeps {
+  store: ConnectorStore
+  ado: Tracker
+  createRepo: (name: string, description: string) => Promise<string> // returns the https URL
+  repoUrlFor?: (name: string) => string // the URL a new repo would get (for summaries)
+  unregister: (adoProjectId: string) => void
+  cfg: { org: string; publicBaseUrl: string; webhookSecret: string; assignee?: string; appsDomain: string; ownerEmail: string; githubOwner?: string }
+  controls: AgentControls
+  // Google Drive projects (optional): the tracker, and the "doc saved" call to our own
+  // /webhook that the MCP makes after it writes a story doc.
+  gdrive?: GdriveTracker
+  postGdriveHook?: (ref: DocRef, eventType: 'created' | 'updated') => Promise<void>
+  // Scripted conversations (playbooks/*.md).
+  playbooks?: () => Playbook[]
+  // Complete removal of demo projects (src/demo/purge.ts).
+  // Promote what is on staging (or a given commit) to production (src/deploy).
+  promote?: (adoProjectId: string, o: { sha?: string; by: string }) => Promise<{ ok: boolean; message: string }>
+  demo?: {
+    running(adoProjectId: string): number[]
+    describe(t: DemoTarget): Promise<string[]>
+    purge(t: DemoTarget): Promise<{ done: string[]; failed: string[] }>
+  }
+}
+
+// The agent engine's switches and state, as the connector sees them.
+export interface AgentControls {
+  isPaused(adoProjectId: string): boolean
+  setPaused(adoProjectId: string, paused: boolean): void
+  isAllPaused(): boolean
+  setAllPaused(paused: boolean): void
+  project(adoProjectId: string): { slug: string; status: string } | undefined
+  stories(adoProjectId: string): { workItemId: number; status: string; costUsd: number; updatedAt: number }[]
+  // Per-project triggers (JSON, null = default). setTriggers returns false for a project
+  // the agents haven't set up yet.
+  triggers?(adoProjectId: string): string | null
+  setTriggers?(adoProjectId: string, json: string | null): boolean
+  // What is deployed where (src/deploy): the newest successful deploy per environment.
+  environments?(adoProjectId: string): Environments
+}
+
+export interface Environments {
+  staging?: { sha: string; url: string | null; at: number }
+  production?: { sha: string; url: string | null; at: number; by: string | null }
+  single?: { sha: string; url: string | null; at: number } // a project without staging
+}
+
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+export type ProjectPick = { kind: 'ok'; project: TrackerProject } | { kind: 'question'; text: string }
+
+const STORY_TAGS = 'autobuild; via-mcp'
+
+// "York Tractors" -> "Y O R K, T R A C T O R S", so a misheard name is caught when read aloud.
+export const spellOut = (name: string) =>
+  name
+    .trim()
+    .split(/\s+/)
+    .map((w) => [...w.toUpperCase()].join(' '))
+    .join(', ')
+export const DEMO_TAG = 'demo'
+
+export class ConnectorTools {
+  constructor(private readonly d: ConnectorDeps) {}
+
+  // ---- access ---------------------------------------------------------------------
+  user(email: string): User {
+    const u = this.d.store.activeUser(email)
+    if (!u) throw new ToolError(noAccess())
+    return u
+  }
+
+  private requireRole(email: string, roles: Role[]): User {
+    const u = this.user(email)
+    if (!roles.includes(u.role)) throw new ToolError(`This needs the ${roles.join(' or ')} role; you are ${u.role}.`)
+    return u
+  }
+
+  private async visibleProjects(u: User): Promise<{ all: TrackerProject[]; mine: TrackerProject[] }> {
+    const all = await this.d.ado.listProjects()
+    if (u.role === 'owner') return { all, mine: all }
+    const granted = new Set(this.d.store.grantedProjectIds(u.email))
+    return { all, mine: all.filter((p) => granted.has(p.id)) }
+  }
+
+  // Fuzzy-matches `query` among `pool`. Unknown/ambiguous → a question for the user.
+  static match(pool: TrackerProject[], query: string): TrackerProject[] {
+    const q = query.trim().toLowerCase()
+    const qs = slugify(query)
+    if (!q) return []
+    const exact = pool.filter((p) => p.name.toLowerCase() === q || slugify(p.name) === qs)
+    if (exact.length) return exact
+    const contains = pool.filter((p) => p.name.toLowerCase().includes(q) || (qs.length > 0 && slugify(p.name).includes(qs)))
+    if (contains.length) return contains
+    // e.g. "the yachtyo project" → YachtYo
+    return pool.filter((p) => qs.length >= 3 && qs.includes(slugify(p.name)))
+  }
+
+  async resolve(email: string, query: string | undefined, scope: 'mine' | 'any' = 'mine'): Promise<ProjectPick> {
+    const u = this.user(email)
+    const { all, mine } = await this.visibleProjects(u)
+    const pool = scope === 'any' ? all : mine
+    const list = pool.map((p) => p.name).join(', ') || '(none yet)'
+    if (!query || !query.trim()) return { kind: 'question', text: `Which ADO project is this for? Your projects: ${list}.` }
+    const hits = ConnectorTools.match(pool, query)
+    if (hits.length === 1) return { kind: 'ok', project: hits[0]! }
+    if (hits.length > 1) return { kind: 'question', text: `"${query}" matches more than one project: ${hits.map((p) => p.name).join(', ')}. Which one?` }
+    if (scope === 'mine' && ConnectorTools.match(all, query).length) throw new ToolError(NO_PROJECT_ACCESS)
+    return { kind: 'question', text: `I don't know a project called "${query}". Which ADO project is this for? Your projects: ${list}.` }
+  }
+
+  // ---- tools --------------------------------------------------------------------------
+  async whoami(email: string): Promise<string> {
+    const u = this.user(email)
+    const { mine } = await this.visibleProjects(u)
+    return `You are ${u.email} (${u.role}) on ${brand.product}. Projects: ${mine.map((p) => p.name).join(', ') || 'none yet'}.`
+  }
+
+  async listProjects(email: string): Promise<string> {
+    const u = this.user(email)
+    const { mine } = await this.visibleProjects(u)
+    if (!mine.length) return 'You have no projects yet. Ask an admin to grant you one, or create one with create_project.'
+    return mine.map((p) => `- ${p.name}`).join('\n')
+  }
+
+  async createProject(
+    email: string,
+    a: {
+      name: string
+      description: string
+      stack?: string
+      hosting?: string
+      owner?: string
+      createRepo?: boolean
+      tracker?: 'ado' | 'gdrive'
+      // Demo playbook (playbooks/demo.md): a throw-away project that delete_demo_project removes completely.
+      demo?: boolean
+      architectTrigger?: ArchitectOn
+      architectAssignee?: string
+      buildTrigger?: BuildOn
+      logo?: boolean
+      colors?: string
+      // Demo projects are created in two steps: the first call returns a summary and this code.
+      confirm?: string
+    },
+  ): Promise<string> {
+    const u = this.user(email)
+    if (u.role === 'client') throw new ToolError('Clients cannot create projects. Ask ' + brand.operator + ' to create one for you.')
+    if (a.demo && u.role !== 'owner' && u.role !== 'admin') throw new ToolError('Only the ' + brand.operator + ' owner or an admin can create demo projects.')
+    // Triggers chosen up front are applied when the agents register the project.
+    let triggers: ProjectTriggers | null = null
+    if (a.architectTrigger || a.buildTrigger) {
+      const assignee = a.architectAssignee?.trim()
+      const parsed = projectTriggersSchema.safeParse({
+        architect: { on: a.architectTrigger ?? 'on-active', ...(assignee && a.architectTrigger === 'on-assignment' ? { assignee } : {}) },
+        build: { on: a.buildTrigger ?? 'after-architect' },
+      })
+      if (!parsed.success) throw new ToolError(`Those triggers are not valid: ${parsed.error.issues.map((i) => i.message).join('; ')}`)
+      triggers = isDefaultTriggers(parsed.data) ? null : parsed.data
+      if (triggers && a.tracker === 'gdrive') throw new ToolError('Google Drive projects only support the default triggers (Drive docs have no assignment or Active state).')
+    }
+    const owner = normEmail(a.owner?.trim() || this.d.cfg.ownerEmail)
+    if (!EMAIL.test(owner)) throw new ToolError(`"${a.owner}" is not a valid email address for the project owner.`)
+    const name = a.name.trim()
+    if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{1,59}$/.test(name)) throw new ToolError('Project names are 2-60 letters, digits, spaces, dots, dashes or underscores.')
+    const slug = slugify(name)
+    const existing = (await this.d.ado.listProjects()).find((p) => p.name.toLowerCase() === name.toLowerCase() || slugify(p.name) === slug)
+    if (existing) throw new ToolError(`A project named "${existing.name}" already exists.`)
+
+    // createRepo: false = no GitHub repo for now; the app lives in local git on the agents
+    // box until a create_repo story connects it (src/story/createRepo.ts).
+    const withRepo = a.createRepo !== false
+    // tracker 'gdrive': stories are Google Docs in a Drive folder named after the project.
+    const drive = a.tracker === 'gdrive'
+    if (drive && !this.d.gdrive) throw new ToolError('Google Drive projects are not enabled on the agents service (Drive is not connected).')
+
+    // A demo is only created after its summary was read back and confirmed: the first call
+    // returns the summary and a code bound to exactly these details; the second creates it.
+    if (a.demo) {
+      const details = {
+        name,
+        description: a.description.trim(),
+        stack: a.stack?.trim() || null,
+        createRepo: withRepo,
+        tracker: drive ? 'gdrive' : 'ado',
+        triggers,
+        logo: !!a.logo,
+        colors: a.colors?.trim() || null,
+        owner,
+      }
+      const key = `demo:${createHash('sha256').update(JSON.stringify(details)).digest('hex').slice(0, 40)}`
+      if (!a.confirm) {
+        const token = this.d.store.createConfirmation(u.email, 'create_demo_project', key)
+        return [
+          'Nothing has been created yet. Read this summary to the user, then ask: "Shall I create it?"',
+          `- Name: ${name} (spelled: ${spellOut(name)})`,
+          `- What it does: ${details.description}`,
+          `- Stack: ${details.stack ?? 'React web app, Node middle tier, Postgres (the default)'}`,
+          `- Code repo: ${withRepo ? `yes, ${this.d.repoUrlFor?.(slug) ?? `github.com/${this.d.cfg.githubOwner ?? '<owner>'}/${slug}`}` : 'no'}`,
+          `- Stories in: ${drive ? 'Google Drive' : 'Azure DevOps'}`,
+          `- Triggers: ${describeTriggers(triggers ?? effectiveTriggers(null))}`,
+          `- Logo: ${details.logo ? 'yes, the agents design one' : 'no'}; colors: ${details.colors ?? 'not specified'}`,
+          `- Address: https://${slug}.${this.d.cfg.appsDomain}`,
+          `- Flagged as a DEMO: "delete the demo project ${name}" removes it completely later.`,
+          `Only after a clear yes, call create_project again with exactly the same values plus confirm="${token}" (valid for 10 minutes). If anything changes, call it again without confirm and read the new summary back.`,
+        ].join('\n')
+      }
+      if (!this.d.store.useConfirmation(a.confirm, u.email, 'create_demo_project', key)) {
+        throw new ToolError(
+          'That confirmation does not match these details, or it expired. Nothing was created. Call create_project again without confirm, read the new summary back, and confirm.',
+        )
+      }
+    }
+    const repoUrl = withRepo ? await this.d.createRepo(slug, `${name}, built by ${brand.product}`) : null
+    const projDesc = `${a.demo ? '[DEMO] ' : ''}${a.description}`.slice(0, 500)
+    const project = drive ? await this.d.gdrive!.createProject(name, projDesc) : await this.d.ado.createProject(name, projDesc)
+    // Azure DevOps webhooks must work. Jira (admin rights) and GitHub webhooks are a speed-up:
+    // without them the reconcile poll still picks up every story.
+    const native = project.id.startsWith('jira:') ? 'Jira' : project.id.startsWith('gh:') ? 'GitHub Issues' : null
+    let hookNote = ''
+    if (!drive) {
+      const header = `X-Webhook-Secret:${this.d.cfg.webhookSecret}`
+      try {
+        for (const ev of ['created', 'updated'] as const) {
+          await this.d.ado.registerWebhook(project.id, ev, `${this.d.cfg.publicBaseUrl}/webhook`, header)
+        }
+      } catch (e) {
+        if (!native) throw e
+        hookNote = ` (no webhook: ${(e as Error).message.slice(0, 160)}; the agents poll for stories instead)`
+      }
+    }
+    this.d.store.grant(u.email, project.id, u.email)
+    this.d.store.recordCreator(project.id, project.name, u.email)
+    this.d.store.setProjectMeta(project.id, {
+      demo: !!a.demo,
+      stack: a.stack?.trim() || null,
+      pendingTriggers: triggers ? JSON.stringify(triggers) : null,
+      createdRepoUrl: repoUrl,
+    })
+    const newClient = this.ensureClient(owner, u.email)
+    this.d.store.setProjectOwner(project.id, owner, u.email)
+
+    const desc = [
+      `<p>${escapeHtml(a.description).replace(/\n/g, '<br/>')}</p>`,
+      a.stack ? `<p><b>Stack:</b> ${escapeHtml(a.stack)}</p>` : '<p><b>Stack:</b> React web app, Node middle tier, Postgres.</p>',
+      a.hosting ? `<p><b>Hosting:</b> ${escapeHtml(a.hosting)}</p>` : '',
+      a.logo ? `<p><b>Logo:</b> design a simple, original SVG logo for ${escapeHtml(name)} and use it in the site header and as the favicon.</p>` : '',
+      a.colors?.trim() ? `<p><b>Brand colors:</b> ${escapeHtml(a.colors.trim())}. Use them for the site theme.</p>` : '',
+      a.demo ? '<p><i>This is a demo project: it is deleted completely when the demo is over.</i></p>' : '',
+      repoUrl ? `<p><b>Repo:</b> ${escapeHtml(repoUrl)}</p>` : '<p><b>Repo:</b> none for now (local git only; use create_repo later).</p>',
+      `<p><b>Project owner:</b> ${escapeHtml(owner)}</p>`,
+      `<p><i>Requested by ${escapeHtml(u.email)} via Claude.</i></p>`,
+    ].join('')
+    const story = await this.createStoryIn(project.name, `Initialize ${name}`, desc, undefined, [...(withRepo ? [] : [NO_REPO_TAG]), ...(a.demo ? [DEMO_TAG] : [])])
+    this.d.store.audit(u.email, 'create_project', project.name, `created; owner ${owner}; story #${story}`)
+    return [
+      `Created ${name}:`,
+      drive
+        ? `- Google Drive folder "${project.name}"; each story is a Google Doc in it`
+        : native
+          ? `- ${native} project "${project.name}"${hookNote || ` with webhooks to ${brand.product}`}`
+          : `- Azure DevOps project "${project.name}" with webhooks to ${brand.product}`,
+      repoUrl ? `- Private GitHub repo ${repoUrl}` : '- No GitHub repo (local git only on the agents box; ask for create_repo when you want one)',
+      `- Story #${story} "Initialize ${name}" (Active, tagged autobuild${a.demo ? ' and demo' : ''})`,
+      a.demo ? '- Flagged as a DEMO: "delete the demo project" removes it completely' : '',
+      triggers ? `- Triggers once it is set up: ${describeTriggers(triggers)}` : '',
+      `- Project owner: ${owner}${newClient ? ' (registered now as a client)' : ''}`,
+      `The agents will set it up and host it at https://${slug}.${this.d.cfg.appsDomain} when it is done.`,
+      owner !== u.email
+        ? `${owner} can use it from Claude: add the custom connector ${this.d.cfg.publicBaseUrl}/claude and sign in with Google or Microsoft as ${owner}.`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+  }
+
+  async deleteProject(email: string, query: string, confirm?: string): Promise<string> {
+    const u = this.user(email)
+    const pick = await this.resolve(email, query)
+    if (pick.kind === 'question') return pick.text
+    const p = pick.project
+    const creator = this.d.store.creatorOf(p.id)
+    if (u.role !== 'owner' && creator !== u.email) throw new ToolError('Only the project creator or the owner can delete a project.')
+    if (!confirm) {
+      const token = this.d.store.createConfirmation(u.email, 'delete_project', p.id)
+      return (
+        `This will delete the Azure DevOps project "${p.name}" (its boards and stories; Azure DevOps keeps it restorable for 28 days) ` +
+        `and remove it from ${brand.product}. The GitHub repo and databases are NOT deleted. ` +
+        `To confirm, call delete_project again with confirm="${token}" (valid for 10 minutes).`
+      )
+    }
+    if (!this.d.store.useConfirmation(confirm, u.email, 'delete_project', p.id)) throw new ToolError('That confirmation is invalid or expired. Call delete_project again without confirm.')
+    await this.d.ado.deleteProject(p.id)
+    this.d.unregister(p.id)
+    this.d.store.forgetProject(p.id)
+    this.d.store.audit(u.email, 'delete_project', p.name, 'deleted')
+    return `Deleted the Azure DevOps project "${p.name}". The GitHub repo and databases were kept.`
+  }
+
+  // ---- demo projects ----------------------------------------------------------------------
+  // Removes a project created as a demo completely: app, databases, folders, the GitHub repo
+  // the engine created, the ADO project and the engine's records. Two steps, like delete_project.
+  async deleteDemoProject(email: string, query: string, confirm?: string): Promise<string> {
+    const u = this.requireRole(email, ['owner', 'admin'])
+    const pick = await this.resolve(email, query, 'any')
+    if (pick.kind === 'question') return pick.text
+    const p = pick.project
+    const meta = this.d.store.projectMeta(p.id)
+    if (!meta?.demo) {
+      throw new ToolError(`${p.name} is not a demo project, so nothing was deleted. Only projects created as demos can be deleted this way.`)
+    }
+    if (!this.d.demo) throw new ToolError('Deleting demo projects is not available on this server.')
+    const busy = this.d.demo.running(p.id)
+    if (busy.length) {
+      throw new ToolError(`The agents are working on ${p.name} right now (${busy.map((id) => `#${id}`).join(', ')}). Stop that first (stop_story), then delete the demo.`)
+    }
+    const target: DemoTarget = { adoProjectId: p.id, name: p.name, createdRepoUrl: meta.createdRepoUrl }
+    if (!confirm) {
+      const lines = await this.d.demo.describe(target)
+      const token = this.d.store.createConfirmation(u.email, 'delete_demo_project', p.id)
+      return [
+        `Deleting the demo project "${p.name}" removes:`,
+        ...lines.map((l) => `- ${l}`),
+        `To confirm, call delete_demo_project again with confirm="${token}" (valid for 10 minutes).`,
+      ].join('\n')
+    }
+    if (!this.d.store.useConfirmation(confirm, u.email, 'delete_demo_project', p.id)) {
+      throw new ToolError('That confirmation is invalid or expired. Call delete_demo_project again without confirm.')
+    }
+    const r = await this.d.demo.purge(target)
+    this.d.store.audit(u.email, 'delete_demo_project', p.name, r.failed.length ? `partly: ${r.failed.length} step(s) failed` : 'deleted')
+    return [
+      r.failed.length ? `Deleted most of the demo project ${p.name}.` : `Deleted the demo project ${p.name}.`,
+      ...r.done.map((l) => `- ${l}`),
+      ...(r.failed.length ? ['Could not remove:', ...r.failed.map((l) => `- ${l}`)] : []),
+    ].join('\n')
+  }
+
+  // ---- playbooks ----------------------------------------------------------------------------
+  availablePlaybooks(email: string): Playbook[] {
+    const u = this.d.store.activeUser(email)
+    return u ? playbooksFor(this.d.playbooks?.() ?? [], u.role) : []
+  }
+
+  listPlaybooks(email: string): string {
+    const u = this.user(email)
+    const list = playbooksFor(this.d.playbooks?.() ?? [], u.role)
+    if (!list.length) return 'There are no playbooks for you yet.'
+    return list.map((p) => `- ${p.name}: ${p.title}. ${p.description}${p.triggers.length ? ` (say e.g. "${p.triggers[0]}")` : ''}`).join('\n')
+  }
+
+  getPlaybook(email: string, name: string): string {
+    const u = this.user(email)
+    const list = playbooksFor(this.d.playbooks?.() ?? [], u.role)
+    const q = name.trim().toLowerCase()
+    const hit = list.find((p) => p.name === q) ?? list.find((p) => p.name.includes(q) || p.title.toLowerCase().includes(q))
+    if (!hit) return `There is no playbook called "${name}". Playbooks: ${list.map((p) => p.name).join(', ') || 'none'}.`
+    this.d.store.audit(u.email, 'get_playbook', null, hit.name)
+    return hit.body
+  }
+
+  async listStories(email: string, query: string, opts: { state?: string; text?: string } = {}): Promise<string> {
+    const pick = await this.resolve(email, query)
+    if (pick.kind === 'question') return pick.text
+    const ids = (
+      await this.d.ado.findStoryIds(pick.project.name, {
+        kind: 'story',
+        states: opts.state ? [opts.state] : undefined,
+        titleContains: opts.text || undefined,
+        newestFirst: true,
+      })
+    ).slice(0, 50)
+    if (!ids.length) return `No matching stories in ${pick.project.name}.`
+    const items = await this.d.ado.getStories(ids)
+    return items
+      .map((w) => {
+        const agent = w.tags.filter((t) => t.toLowerCase().startsWith('agent:'))
+        return `#${w.id} [${w.state}] ${w.title}${agent.length ? ` (${agent.join(', ')})` : ''}`
+      })
+      .join('\n')
+  }
+
+  async getStory(email: string, query: string, id: number): Promise<string> {
+    const pick = await this.resolve(email, query)
+    if (pick.kind === 'question') return pick.text
+    const w = await this.d.ado.getStory(id)
+    if (!w || w.project !== pick.project.name) return `Story #${id} was not found in ${pick.project.name}.`
+    const tags = w.tags
+    const desc = stripHtml(w.description)
+    return [
+      `#${w.id} ${w.title}`,
+      `Type: ${w.type}; State: ${w.state}; Tags: ${tags.join(', ') || 'none'}`,
+      `Agent status: ${agentStatus(tags)}`,
+      '',
+      desc.slice(0, 4000),
+    ].join('\n')
+  }
+
+  async createStory(email: string, query: string, a: { title: string; description: string; acceptanceCriteria?: string }): Promise<string> {
+    const u = this.user(email)
+    const pick = await this.resolve(email, query)
+    if (pick.kind === 'question') return pick.text
+    if (!a.title.trim()) throw new ToolError('A story needs a title.')
+    const desc = `<p>${escapeHtml(a.description).replace(/\n/g, '<br/>')}</p><p><i>Requested by ${escapeHtml(u.email)} via Claude.</i></p>`
+    const ac = a.acceptanceCriteria ? `<p>${escapeHtml(a.acceptanceCriteria).replace(/\n/g, '<br/>')}</p>` : undefined
+    const t = this.triggersOf(pick.project.id)
+    const how = newStoryFields(t)
+    const demo = this.d.store.projectMeta(pick.project.id)?.demo ? [DEMO_TAG] : []
+    const id = await this.createStoryIn(pick.project.name, a.title.trim().slice(0, 250), desc, ac, demo, how)
+    this.d.store.audit(u.email, 'create_story', pick.project.name, `#${id}`)
+    const hint = nextStepHint(t)
+    return `Created story #${id} in ${pick.project.name}: "${a.title.trim()}" (${how.state}${how.assign ? '' : ', unassigned'}, tagged autobuild). ${hint ?? 'The agents will pick it up.'}`
+  }
+
+  // Creates a story asking the agents to create the project's GitHub repo and move its
+  // history there. If the project already has a repo, the agents just close the story.
+  async createRepoStory(email: string, query: string): Promise<string> {
+    const u = this.user(email)
+    if (u.role === 'client') throw new ToolError('Clients cannot create repos. Ask ' + brand.operator + ' to do it for you.')
+    const pick = await this.resolve(email, query)
+    if (pick.kind === 'question') return pick.text
+    const desc =
+      '<p>Create the private GitHub repo for this project and push its history to it. ' +
+      'If the project already has a GitHub repo, there is nothing to do and this story is closed.</p>' +
+      `<p><i>Requested by ${escapeHtml(u.email)} via Claude.</i></p>`
+    const id = await this.createStoryIn(pick.project.name, 'Create GitHub repo', desc, undefined, [CREATE_REPO_TAG])
+    this.d.store.audit(u.email, 'create_repo', pick.project.name, `#${id}`)
+    return `Created story #${id} in ${pick.project.name}: "Create GitHub repo" (Active). The agents will create the repo and push the code, or close the story if the repo already exists.`
+  }
+
+  // `how` follows the project's triggers: unassigned when the architect waits for an
+  // assignment, New when dev & QA wait for the story to be set Active.
+  private async createStoryIn(
+    projectName: string,
+    title: string,
+    descHtml: string,
+    acHtml: string | undefined,
+    extraTags: string[] = [],
+    how: { assign: boolean; state: 'New' | 'Active' } = { assign: true, state: 'Active' },
+  ): Promise<number> {
+    const tags = [...STORY_TAGS.split(';').map((t) => t.trim()).filter(Boolean), ...extraTags]
+    const { id } = await this.d.ado.createStory(projectName, {
+      kind: 'story',
+      title,
+      description: descHtml,
+      acceptance: acHtml,
+      tags,
+      assignee: how.assign && this.d.cfg.assignee ? this.d.cfg.assignee : undefined,
+    })
+    if (how.state === 'Active') await this.d.ado.update(id, { state: 'active' })
+    await this.docSaved(id, 'created')
+    return id
+  }
+
+  // A Google Drive story doc was written: tell the engine through its webhook, as ADO
+  // does with a service hook. ADO stories need nothing here.
+  private async docSaved(id: number, eventType: 'created' | 'updated'): Promise<void> {
+    if (!isGdriveId(id) || !this.d.gdrive || !this.d.postGdriveHook) return
+    const ref = this.d.gdrive.ref(id)
+    if (ref) await this.d.postGdriveHook(ref, eventType)
+  }
+
+  // For a story doc written by hand in a Google Drive project folder: start the agents on it.
+  async startStory(email: string, query: string, docId: string): Promise<string> {
+    const u = this.user(email)
+    const pick = await this.resolve(email, query)
+    if (pick.kind === 'question') return pick.text
+    if (!this.d.gdrive || !pick.project.id.startsWith('gdrive:')) throw new ToolError(`${pick.project.name} is not a Google Drive project; its stories start from Azure DevOps.`)
+    const id = docId.trim().replace(/^.*\/d\/([A-Za-z0-9_-]+).*$/, '$1') // accept a doc URL too
+    const ref = await this.d.gdrive.adopt(pick.project.id.slice('gdrive:'.length), id).catch((e: Error) => {
+      throw new ToolError(e.message)
+    })
+    await this.d.postGdriveHook?.(ref, 'updated')
+    this.d.store.audit(u.email, 'start_story', pick.project.name, `#${ref.id} (${ref.fileName})`)
+    return `Story #${ref.id} "${ref.fileName}" in ${pick.project.name} is queued for the agents.`
+  }
+
+  // ---- user administration -------------------------------------------------------------
+  registerUser(email: string, target: string, role: 'member' | 'admin' | 'client' = 'member'): string {
+    const caller = this.requireRole(email, ['owner', 'admin'])
+    const t = normEmail(target)
+    if (!EMAIL.test(t)) throw new ToolError('That is not a valid email address.')
+    const existing = this.d.store.getUser(t)
+    if (existing?.role === 'owner') throw new ToolError('The owner cannot be changed.')
+    if ((role === 'admin' || existing?.role === 'admin') && caller.role !== 'owner') throw new ToolError('Only the owner can add or change admins.')
+    this.d.store.upsertUser(t, role, caller.email)
+    this.d.store.audit(caller.email, 'register_user', null, `${t} as ${role}`)
+    return `${t} is registered as ${role}. They have no projects until you grant some (grant_project). They connect Claude to ${this.d.cfg.publicBaseUrl}/claude and sign in with Google or Microsoft as ${t}.`
+  }
+
+  removeUser(email: string, target: string): string {
+    const caller = this.requireRole(email, ['owner', 'admin'])
+    const t = this.d.store.getUser(target)
+    if (!t || t.status !== 'active') return `${normEmail(target)} is not a registered user.`
+    if (t.role === 'owner') throw new ToolError('The owner cannot be removed.')
+    if (t.role === 'admin' && caller.role !== 'owner') throw new ToolError('Only the owner can remove an admin.')
+    this.d.store.removeUser(t.email)
+    this.d.store.audit(caller.email, 'remove_user', null, t.email)
+    return `${t.email} was removed. Their next call will be refused.`
+  }
+
+  // Admins and the global owner manage any project; a project's owner manages its teammates.
+  private async managedProject(email: string, query: string, what = 'change who has access to it'): Promise<{ caller: User; pick: ProjectPick }> {
+    const caller = this.user(email)
+    const isAdmin = caller.role === 'owner' || caller.role === 'admin'
+    const pick = await this.resolve(email, query, isAdmin ? 'any' : 'mine')
+    if (pick.kind === 'ok' && !isAdmin && this.d.store.projectRole(caller.email, pick.project.id) !== 'owner') {
+      throw new ToolError(`Only the owner of ${pick.project.name} or a ${brand.operator} admin can ${what}.`)
+    }
+    return { caller, pick }
+  }
+
+  // Registers an unknown address as a client; returns true if it was new.
+  private ensureClient(target: string, by: string): boolean {
+    if (this.d.store.activeUser(target)) return false
+    this.d.store.upsertUser(target, 'client', by)
+    this.d.store.audit(by, 'register_user', null, `${normEmail(target)} as client`)
+    return true
+  }
+
+  async grantProject(email: string, target: string, query: string): Promise<string> {
+    const t = normEmail(target)
+    if (!EMAIL.test(t)) throw new ToolError('That is not a valid email address.')
+    const { caller, pick } = await this.managedProject(email, query)
+    if (pick.kind === 'question') return pick.text
+    const isAdmin = caller.role === 'owner' || caller.role === 'admin'
+    if (!isAdmin && !this.d.store.activeUser(t) && this.d.store.getUser(t)) {
+      throw new ToolError(`${t} was removed from ${brand.product}; only an admin can bring them back.`)
+    }
+    if (!this.d.store.activeUser(t) && isAdmin && caller.role !== 'owner' && this.d.store.getUser(t)?.role === 'admin') {
+      throw new ToolError('Only the owner can restore an admin.')
+    }
+    const added = this.ensureClient(t, caller.email)
+    this.d.store.grant(t, pick.project.id, caller.email)
+    this.d.store.audit(caller.email, 'grant_project', pick.project.name, t)
+    return `${t} now has access to ${pick.project.name}${added ? ' (registered as a client)' : ''}. They add the custom connector ${this.d.cfg.publicBaseUrl}/claude in Claude and sign in with Google or Microsoft as ${t}.`
+  }
+
+  async revokeProject(email: string, target: string, query: string): Promise<string> {
+    const { caller, pick } = await this.managedProject(email, query)
+    if (pick.kind === 'question') return pick.text
+    const t = this.d.store.getUser(target)
+    if (t?.role === 'owner') throw new ToolError('The ' + brand.operator + ' owner always has access to every project.')
+    const isAdmin = caller.role === 'owner' || caller.role === 'admin'
+    if (!isAdmin && this.d.store.projectRole(target, pick.project.id) === 'owner') throw new ToolError("You can't remove the project owner.")
+    if (!isAdmin && t?.role === 'admin') throw new ToolError("You can't remove " + brand.operator + " admins from a project.")
+    const removed = this.d.store.revoke(target, pick.project.id)
+    this.d.store.audit(caller.email, 'revoke_project', pick.project.name, normEmail(target))
+    return removed ? `${normEmail(target)} no longer has access to ${pick.project.name}.` : `${normEmail(target)} did not have access to ${pick.project.name}.`
+  }
+
+  async setProjectOwner(email: string, target: string, query: string): Promise<string> {
+    const caller = this.requireRole(email, ['owner', 'admin'])
+    const t = normEmail(target)
+    if (!EMAIL.test(t)) throw new ToolError('That is not a valid email address.')
+    const pick = await this.resolve(email, query, 'any')
+    if (pick.kind === 'question') return pick.text
+    const added = this.ensureClient(t, caller.email)
+    this.d.store.setProjectOwner(pick.project.id, t, caller.email)
+    this.d.store.audit(caller.email, 'set_project_owner', pick.project.name, t)
+    return `${t} is now the owner of ${pick.project.name}${added ? ' (registered as a client)' : ''}.`
+  }
+
+  async listProjectMembers(email: string, query: string): Promise<string> {
+    const pick = await this.resolve(email, query)
+    if (pick.kind === 'question') return pick.text
+    const rows = this.d.store.projectMembers(pick.project.id)
+    const owner = rows.find((r) => r.role === 'owner')?.email ?? this.d.cfg.ownerEmail
+    const others = rows.filter((r) => r.role !== 'owner')
+    return [
+      `${pick.project.name}`,
+      `Owner: ${owner}`,
+      `Team: ${others.map((r) => `${r.email}${r.userRole === 'client' ? '' : ` (${brand.operator} ${r.userRole})`}`).join(', ') || 'nobody else'}`,
+      `${brand.operator} owner ${this.d.cfg.ownerEmail} has access to every project.`,
+    ].join('\n')
+  }
+
+  // ---- triggers ---------------------------------------------------------------------------
+  triggersOf(adoProjectId: string): ProjectTriggers {
+    // Before the agents register a project, the triggers chosen at create_project apply.
+    return effectiveTriggers(this.d.controls.triggers?.(adoProjectId) ?? this.d.store.projectMeta(adoProjectId)?.pendingTriggers ?? null)
+  }
+
+  async getProjectTriggers(email: string, query: string): Promise<string> {
+    this.user(email)
+    const pick = await this.resolve(email, query)
+    if (pick.kind === 'question') return pick.text
+    return `${pick.project.name}: ${describeTriggers(this.triggersOf(pick.project.id))}`
+  }
+
+  // Changes what starts the architect and the dev/QA agents on one project. Only the
+  // The owner, admins and the project's owner may do this.
+  async setProjectTriggers(
+    email: string,
+    query: string,
+    a: { architect?: ArchitectOn; assignee?: string | null; build?: BuildOn },
+  ): Promise<string> {
+    const { caller, pick } = await this.managedProject(email, query, 'change its agent triggers')
+    if (pick.kind === 'question') return pick.text
+    if (!this.d.controls.setTriggers) throw new ToolError('Triggers cannot be changed on this server.')
+    const cur = this.triggersOf(pick.project.id)
+    const architectOn = a.architect ?? cur.architect.on
+    // A new architect choice without an assignee clears the old one; "assignee" alone keeps the choice.
+    const assignee = (a.assignee !== undefined ? (a.assignee ?? '') : a.architect && a.architect !== cur.architect.on ? undefined : cur.architect.assignee)?.trim()
+    const parsed = projectTriggersSchema.safeParse({
+      architect: { on: architectOn, ...(assignee ? { assignee } : {}) },
+      build: { on: a.build ?? cur.build.on },
+    })
+    if (!parsed.success) throw new ToolError(`Those triggers are not valid: ${parsed.error.issues.map((i) => i.message).join('; ')}`)
+    const next = parsed.data
+    if (next.architect.on === 'on-save' && next.architect.assignee) delete next.architect.assignee
+    if (pick.project.id.startsWith('gdrive:') && !isDefaultTriggers(next)) {
+      throw new ToolError(`${pick.project.name} keeps its stories in Google Drive, which has no assignment or Active state; only the default triggers work there.`)
+    }
+    if (!this.d.controls.setTriggers(pick.project.id, JSON.stringify(next))) {
+      throw new ToolError(`${pick.project.name} hasn't been set up by the agents yet, so it has no triggers to change.`)
+    }
+    const text = describeTriggers(next)
+    this.d.store.audit(caller.email, 'set_project_triggers', pick.project.name, text)
+    const planned = this.d.controls.stories(pick.project.id).filter((s) => s.status === 'planned').length
+    const note =
+      planned && next.build.on === 'after-architect'
+        ? ` ${planned} planned ${planned === 1 ? 'story is' : 'stories are'} still waiting: set ${planned === 1 ? 'it' : 'them'} Active (or retry) to start dev & QA.`
+        : ''
+    return `Updated ${pick.project.name}. ${text}${note}`
+  }
+
+  // ---- agent controls ----------------------------------------------------------------------
+  async pauseProject(email: string, query: string, paused: boolean): Promise<string> {
+    const u = this.user(email)
+    const pick = await this.resolve(email, query)
+    if (pick.kind === 'question') return pick.text
+    this.d.controls.setPaused(pick.project.id, paused)
+    this.d.store.audit(u.email, paused ? 'pause_project' : 'resume_project', pick.project.name, 'ok')
+    return paused
+      ? `Paused the agents on ${pick.project.name}. New work waits until you resume; a step already running finishes first. To stop one story now, use stop_story.`
+      : `Resumed the agents on ${pick.project.name}. Waiting work starts now.`
+  }
+
+  pauseAll(email: string, paused: boolean): string {
+    const u = this.requireRole(email, ['owner', 'admin'])
+    this.d.controls.setAllPaused(paused)
+    this.d.store.audit(u.email, paused ? 'pause_all' : 'resume_all', null, 'ok')
+    return paused ? 'Paused the agents on every project. A step already running finishes first.' : 'Resumed the agents on every project.'
+  }
+
+  private async storyIn(email: string, query: string, id: number): Promise<{ text: string } | { project: TrackerProject; wi: Story }> {
+    const pick = await this.resolve(email, query)
+    if (pick.kind === 'question') return { text: pick.text }
+    const w = await this.d.ado.getStory(id)
+    if (!w || w.project !== pick.project.name) return { text: `Story #${id} was not found in ${pick.project.name}.` }
+    return { project: pick.project, wi: w }
+  }
+
+  async stopStory(email: string, query: string, id: number): Promise<string> {
+    const u = this.user(email)
+    const r = await this.storyIn(email, query, id)
+    if ('text' in r) return r.text
+    await changeTags(this.d.ado, id, [TAGS.stop])
+    this.d.store.audit(u.email, 'stop_story', r.project.name, `#${id}`)
+    return `Stopped story #${id} in ${r.project.name} (tagged agent:stop). The agents stop at their next step and won't touch it again until you retry it.`
+  }
+
+  async retryStory(email: string, query: string, id: number): Promise<string> {
+    const u = this.user(email)
+    const r = await this.storyIn(email, query, id)
+    if ('text' in r) return r.text
+    const tags = r.wi.tags
+    const clear = [TAGS.stop, TAGS.blocked, TAGS.needsInfo].filter((t) => tags.some((x) => x.toLowerCase() === t))
+    if (tags.some((x) => x.toLowerCase() === TAGS.shipped)) return `Story #${id} already shipped. Create a new story for more changes.`
+    if (!clear.length) return `Story #${id} is not stopped or blocked; its status is: ${agentStatus(tags)}.`
+    await changeTags(this.d.ado, id, tags.some((x) => x.toLowerCase() === 'autobuild') ? [] : ['autobuild'], clear)
+    await this.docSaved(id, 'updated')
+    this.d.store.audit(u.email, 'retry_story', r.project.name, `#${id} cleared ${clear.join(', ')}`)
+    const paused = this.d.controls.isPaused(r.project.id) || this.d.controls.isAllPaused()
+    return `Story #${id} will be picked up again (removed ${clear.join(', ')}).${paused ? ' The agents are paused, so it waits until you resume them.' : ''} If it was waiting for answers, add them first with answer_story.`
+  }
+
+  // The portal's "Update and rerun": optionally appends text to the story, then clears
+  // agent:stop / agent:blocked / agent:needs-info so the agents pick it up again.
+  async updateAndRetry(email: string, query: string, id: number, text?: string): Promise<string> {
+    const u = this.user(email)
+    const r = await this.storyIn(email, query, id)
+    if ('text' in r) throw new ToolError(r.text)
+    const tags = r.wi.tags
+    if (tags.some((x) => x.toLowerCase() === TAGS.shipped)) throw new ToolError(`Story #${id} already shipped. Create a new story for more changes.`)
+    if (text?.trim()) {
+      const desc = r.wi.description
+      const added = `<p><b>Added by ${escapeHtml(u.email)} via the portal (${new Date().toISOString().slice(0, 10)}):</b><br/>${escapeHtml(text.trim().slice(0, 20_000)).replace(/\n/g, '<br/>')}</p>`
+      await this.d.ado.update(id, { description: desc + added })
+    }
+    const clear = [TAGS.stop, TAGS.blocked, TAGS.needsInfo].filter((t) => tags.some((x) => x.toLowerCase() === t))
+    const add = tags.some((x) => x.toLowerCase() === 'autobuild') ? [] : ['autobuild']
+    if (clear.length || add.length) await changeTags(this.d.ado, id, add, clear)
+    if (clear.length || text?.trim()) await this.docSaved(id, 'updated')
+    this.d.store.audit(u.email, 'portal_retry', r.project.name, `#${id}${text?.trim() ? ' with update' : ''}${clear.length ? ` cleared ${clear.join(', ')}` : ''}`)
+    const paused = this.d.controls.isPaused(r.project.id) || this.d.controls.isAllPaused()
+    if (!clear.length) return text?.trim() ? `Added that to story #${id}.` : `Story #${id} is not stopped or blocked; nothing to rerun.`
+    return `Story #${id} will run again${text?.trim() ? ' with your update' : ''}.${paused ? ' The agents are paused, so it waits until you resume them.' : ''}`
+  }
+
+  // For people without Azure DevOps access (clients): add details or answers to a story,
+  // then let the agents pick it up again if it was waiting or blocked.
+  async answerStory(email: string, query: string, id: number, text: string): Promise<string> {
+    const u = this.user(email)
+    if (!text.trim()) throw new ToolError('Say what to add to the story.')
+    const r = await this.storyIn(email, query, id)
+    if ('text' in r) return r.text
+    const tags = r.wi.tags
+    if (tags.some((x) => x.toLowerCase() === TAGS.shipped)) return `Story #${id} already shipped. Create a new story for more changes.`
+    const desc = r.wi.description
+    const added = `<p><b>Added by ${escapeHtml(u.email)} via Claude (${new Date().toISOString().slice(0, 10)}):</b><br/>${escapeHtml(text.trim()).replace(/\n/g, '<br/>')}</p>`
+    await this.d.ado.update(id, { description: desc + added })
+    const clear = [TAGS.needsInfo, TAGS.blocked].filter((t) => tags.some((x) => x.toLowerCase() === t))
+    if (clear.length) await changeTags(this.d.ado, id, [], clear)
+    await this.docSaved(id, 'updated')
+    this.d.store.audit(u.email, 'answer_story', r.project.name, `#${id}${clear.length ? ` cleared ${clear.join(', ')}` : ''}`)
+    return clear.length
+      ? `Added that to story #${id}; the agents will pick it up again.`
+      : `Added that to story #${id}.${tags.some((x) => x.toLowerCase() === TAGS.stop) ? ' It is stopped; use retry_story to restart it.' : ''}`
+  }
+
+  async projectStatus(email: string, query: string): Promise<string> {
+    const u = this.user(email)
+    const pick = await this.resolve(email, query)
+    if (pick.kind === 'question') return pick.text
+    const p = pick.project
+    const reg = this.d.controls.project(p.id)
+    const paused = this.d.controls.isPaused(p.id)
+    const all = this.d.controls.isAllPaused()
+    const isStaff = u.role !== 'client'
+    const lines = [
+      `${p.name}: ${reg ? (reg.status === 'active' ? 'set up' : reg.status) : 'not set up by the agents yet'}${reg ? `, https://${reg.slug}.${this.d.cfg.appsDomain}` : ''}`,
+      `Agents: ${paused ? 'paused for this project' : all ? 'paused everywhere' : 'running'}`,
+      `Triggers: ${describeTriggers(this.triggersOf(p.id))}`,
+    ]
+    const env = this.d.controls.environments?.(p.id)
+    const when = (t: number) => new Date(t).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+    if (env?.staging) lines.push(`Staging: ${env.staging.sha.slice(0, 8)} (${when(env.staging.at)})${env.staging.url ? `, ${env.staging.url}` : ''}`)
+    if (env?.staging || env?.production) {
+      lines.push(
+        env.production
+          ? `Production: ${env.production.sha.slice(0, 8)} (promoted ${when(env.production.at)}${env.production.by ? ` by ${env.production.by}` : ''})${env.production.url ? `, ${env.production.url}` : ''}`
+          : 'Production: nothing promoted yet (promote_to_production)',
+      )
+      if (env.staging && env.production && !env.production.sha.startsWith(env.staging.sha.slice(0, 7))) lines.push('Staging has changes that are not in production yet.')
+    }
+    const stories = this.d.controls.stories(p.id).slice(0, 10)
+    if (stories.length) {
+      lines.push('Recent stories:')
+      for (const s of stories) {
+        lines.push(`- #${s.workItemId} ${s.status}, updated ${new Date(s.updatedAt).toISOString().slice(0, 16).replace('T', ' ')} UTC${isStaff ? `, cost $${s.costUsd.toFixed(2)}` : ''}`)
+      }
+    } else lines.push('No stories worked on yet.')
+    return lines.join('\n')
+  }
+
+  // Staging -> production: the owner, admins and the project's owner.
+  async promoteToProduction(email: string, query: string, sha?: string): Promise<string> {
+    const { caller, pick } = await this.managedProject(email, query, 'promote it to production')
+    if (pick.kind === 'question') return pick.text
+    if (!this.d.promote) throw new ToolError('Promoting to production is not available on this server.')
+    if (!this.d.controls.project(pick.project.id)) return `${pick.project.name} is not set up by the agents yet.`
+    const r = await this.d.promote(pick.project.id, { sha, by: caller.email })
+    this.d.store.audit(caller.email, 'promote_to_production', pick.project.name, `${sha ?? 'staged'}: ${r.ok ? 'ok' : 'failed'}`)
+    return r.message
+  }
+
+  async listUsers(email: string): Promise<string> {
+    this.requireRole(email, ['owner', 'admin'])
+    const names = new Map((await this.d.ado.listProjects()).map((p) => [p.id, p.name]))
+    return this.d.store
+      .listUsers()
+      .map((u) => `- ${u.email} (${u.role})${u.role === 'owner' ? ': all projects' : `: ${u.projects.map((id) => names.get(id) ?? id).join(', ') || 'no projects'}`}`)
+      .join('\n')
+  }
+}
+
+export function agentStatus(tags: string[]): string {
+  const has = (t: string) => tags.some((x) => x.toLowerCase() === t)
+  if (has(TAGS.stop)) return 'stopped (agent:stop)'
+  if (has(TAGS.shipped)) return 'shipped'
+  if (has(TAGS.blocked)) return 'blocked: see the latest comment on the story'
+  if (has(TAGS.needsInfo)) return 'waiting for answers: see the latest comment'
+  if (has(TAGS.qa)) return 'testing'
+  if (has(TAGS.building)) return 'building'
+  if (has(TAGS.architected)) return 'planned (architected)'
+  if (has('autobuild')) return 'queued for the agents'
+  return 'not tagged autobuild (agents ignore it)'
+}

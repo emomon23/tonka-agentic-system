@@ -1,0 +1,37 @@
+{
+  "subscriptionId": "00000000-0000-0000-0000-000000000001",
+  "notificationId": 3,
+  "id": "1ca023d6-6cff-49dd-b3d1-302b69311810",
+  "eventType": "workitem.updated",
+  "publisherId": "tfs",
+  "message": { "text": "User Story #42 (Initialize Anchor ERP) updated by Jordan Rivera" },
+  "resource": {
+    "id": 7,
+    "workItemId": 42,
+    "rev": 3,
+    "revisedBy": { "displayName": "Jordan Rivera", "uniqueName": "jordan@example.com" },
+    "fields": {
+      "System.Rev": { "oldValue": 2, "newValue": 3 },
+      "System.ChangedDate": { "oldValue": "2026-11-12T10:00:00Z", "newValue": "2026-11-12T10:05:00Z" },
+      "System.ChangedBy": { "oldValue": "Jordan Rivera <jordan@example.com>", "newValue": "Jordan Rivera <jordan@example.com>" },
+      "System.State": { "oldValue": "New", "newValue": "Active" }
+    },
+    "revision": {
+      "id": 42,
+      "rev": 3,
+      "fields": {
+        "System.TeamProject": "Anchor ERP",
+        "System.WorkItemType": "User Story",
+        "System.State": "Active",
+        "System.Title": "Initialize Anchor ERP",
+        "System.Tags": "autobuild"
+      }
+    }
+  },
+  "resourceContainers": {
+    "collection": { "id": "c0000000-0000-0000-0000-000000000000" },
+    "account": { "id": "a0000000-0000-0000-0000-000000000000" },
+    "project": { "id": "p-anchor" }
+  },
+  "createdDate": "2026-11-12T10:05:01Z"
+}

@@ -1,0 +1,12 @@
+# ASP.NET Web Forms runs on .NET Framework 4.x, which needs Windows: there is no Linux
+# toolchain or image. A team that wants it adds a "webforms" agent pack (/new-agent) and a
+# Windows worker with MSBuild (Milestone 4, team mode).
+id: aspnet-webforms
+name: ASP.NET Web Forms
+aliases: [web forms, webforms, asp.net web forms, aspx]
+detect: ["*.aspx", "*.ascx", "*.master"]
+agents: [webforms, qa]
+toolchain:
+  - name: .NET Framework 4.x with MSBuild (Windows)
+    check: msbuild -version
+    install: "Needs a Windows machine with Visual Studio Build Tools (.NET Framework 4.8, MSBuild): https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio"

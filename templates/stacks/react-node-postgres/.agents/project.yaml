@@ -1,0 +1,22 @@
+name: __APP_NAME__
+slug: __APP_SLUG__
+tracker: { project: __ADO_PROJECT__ }
+repo: __REPO_URL__
+defaultBranch: main
+branchPattern: story/{id}-{slug}
+trigger: { tag: autobuild, state: Active }
+tiers:
+  - { id: db, agent: db, paths: ["db/**"], skills: [postgres-migrations] }
+  - { id: backend, agent: backend, paths: ["server/src/**"], skills: [node-api], dependsOn: [db] }
+  - { id: frontend, agent: frontend, paths: ["web/src/**", "web/index.html"], skills: [react-web] }
+  - { id: qa, agent: qa, paths: ["server/tests/**", "web/src/**/*.test.tsx", "web/src/**/*.test.ts"], skills: [] }
+commands:
+  install: npm ci --prefix web --ignore-scripts && npm ci --prefix server --ignore-scripts
+  build: npm run build --prefix web && npm run build --prefix server
+  test: npm test --prefix web && npm test --prefix server
+  migrate: npm run migrate --prefix server
+database: { engine: postgres, name: __DB_IDENT___dev, testName: __DB_IDENT___test }
+hosting: { kind: local, hostname: __APP_HOST__ }
+merge: { mode: auto, approval: phone }
+fixLoopMax: 4
+budgetUsd: 20

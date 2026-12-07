@@ -1,0 +1,241 @@
+import { spawn } from 'node:child_process'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { join, posix } from 'node:path'
+import { parse } from 'yaml'
+import { ComposeError, envOf, instanceOf, normalizeCompose, traefikRoute, validateSlug, type Env } from './validate.ts'
+
+// host-runner: the only container with the Docker socket. It exposes three calls on the
+// compose network (no published port), each needing HOST_RUNNER_TOKEN:
+//   POST /deploy {slug, env?}  validate deploy/compose.yml, `docker compose up -d --build`, add the route
+//                              (env staging|production: see instanceOf)
+//   POST /stop   {slug}   `docker compose down`, remove the route
+//   POST /purge  {slug}   like stop, and also remove the app's images and volumes (demo delete)
+//   GET  /status/:slug    `docker compose ps`
+//   POST /exec-ticket {root, images, ttlSec}  a ticket for /exec, limited to one folder and images
+//   POST /exec {image, cwd, argv, env}  (Authorization: Ticket <t>) runs one command in a
+//        throwaway container of an allowed image, with only the ticket's folder mounted
+
+const PORT = Number(process.env.PORT ?? 4000)
+const TOKEN = process.env.HOST_RUNNER_TOKEN ?? ''
+const PROJECTS_DIR = process.env.PROJECTS_DIR ?? '/work/projects'
+const SECRETS_DIR = process.env.SECRETS_DIR ?? '/secrets'
+const ROUTES_DIR = process.env.ROUTES_DIR ?? '/routes'
+const DOMAIN = process.env.APPS_DOMAIN ?? 'localhost'
+// Toolchain containers: the projects folder as the host sees it (for bind mounts), the
+// network they join (database access for tests), and the uid the agents run as.
+const PROJECTS_HOST_DIR = process.env.PROJECTS_HOST_DIR ?? ''
+const EXEC_NETWORK = process.env.EXEC_NETWORK ?? 'bridge'
+const EXEC_USER = process.env.EXEC_USER ?? '1000:1000'
+
+if (TOKEN.length < 16) {
+  console.error('HOST_RUNNER_TOKEN must be set (16+ characters)')
+  process.exit(1)
+}
+
+const log = (msg: string, extra: Record<string, unknown> = {}) =>
+  console.log(JSON.stringify({ time: new Date().toISOString(), msg, ...extra }))
+
+function authorized(req: IncomingMessage): boolean {
+  const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '')
+  if (!m) return false
+  const a = createHash('sha256').update(m[1]!).digest()
+  const b = createHash('sha256').update(TOKEN).digest()
+  return timingSafeEqual(a, b)
+}
+
+function docker(args: string[], timeoutMs: number): Promise<{ code: number; output: string }> {
+  return new Promise((resolveP) => {
+    const child = spawn('docker', args, { stdio: ['ignore', 'pipe', 'pipe'] })
+    let output = ''
+    const add = (d: Buffer) => (output = (output + d.toString()).slice(-20_000))
+    child.stdout.on('data', add)
+    child.stderr.on('data', add)
+    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs)
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      resolveP({ code: code ?? -1, output })
+    })
+    child.on('error', (e) => {
+      clearTimeout(timer)
+      resolveP({ code: -1, output: e.message })
+    })
+  })
+}
+
+async function readBody(req: IncomingMessage, maxBytes = 10_000): Promise<Record<string, unknown>> {
+  let data = ''
+  for await (const chunk of req) {
+    data += chunk
+    if (data.length > maxBytes) throw new ComposeError('body too large')
+  }
+  try {
+    return data ? (JSON.parse(data) as Record<string, unknown>) : {}
+  } catch {
+    throw new ComposeError('body must be JSON')
+  }
+}
+
+const send = (res: ServerResponse, status: number, body: unknown) => {
+  res.writeHead(status, { 'Content-Type': 'application/json' })
+  res.end(JSON.stringify(body))
+}
+
+let busy: Promise<unknown> = Promise.resolve()
+const serially = <T>(fn: () => Promise<T>): Promise<T> => {
+  const next = busy.then(fn, fn)
+  busy = next.catch(() => undefined)
+  return next
+}
+
+async function deploy(slug: string, env?: Env) {
+  const inst = instanceOf(slug, env)
+  const projectDir = join(PROJECTS_DIR, inst.folder)
+  const composeFile = join(projectDir, 'deploy', 'compose.yml')
+  if (!existsSync(composeFile)) throw new ComposeError(`${inst.folder}: deploy/compose.yml not found`)
+  const secretsFile = join(SECRETS_DIR, inst.secrets)
+  const normalized = normalizeCompose(parse(await readFile(composeFile, 'utf8')), {
+    projectDir,
+    composeFile,
+    secretsFile: existsSync(secretsFile) ? secretsFile : null,
+  })
+  const runFile = `/tmp/compose-${inst.name}.json`
+  await writeFile(runFile, JSON.stringify(normalized, null, 2))
+  log('deploying', { slug, env: env ?? 'default' })
+  const r = await docker(['compose', '-p', inst.name, '-f', runFile, 'up', '-d', '--build', '--remove-orphans'], 20 * 60_000)
+  if (r.code !== 0) return { ok: false, error: `docker compose up failed (exit ${r.code})`, output: r.output.slice(-6000) }
+  await writeFile(join(ROUTES_DIR, `${inst.name}.yml`), traefikRoute(inst.name, DOMAIN))
+  log('deployed', { slug, env: env ?? 'default' })
+  return { ok: true, url: `https://${inst.name}.${DOMAIN}`, output: r.output.slice(-2000) }
+}
+
+async function stop(slug: string, env?: Env) {
+  const name = instanceOf(slug, env).name
+  await rm(join(ROUTES_DIR, `${name}.yml`), { force: true })
+  const r = await docker(['compose', '-p', name, 'down', '--remove-orphans'], 5 * 60_000)
+  return { ok: r.code === 0, output: r.output.slice(-4000) }
+}
+
+// Demo delete: everything /stop does, plus the images it built and its volumes, for the
+// project's staging instance too (if it has one).
+async function purge(slug: string) {
+  let output = ''
+  let ok = true
+  for (const name of [slug, `${slug}-staging`]) {
+    await rm(join(ROUTES_DIR, `${name}.yml`), { force: true })
+    const r = await docker(['compose', '-p', name, 'down', '--rmi', 'local', '--volumes', '--remove-orphans'], 10 * 60_000)
+    await rm(`/tmp/compose-${name}.json`, { force: true })
+    ok &&= r.code === 0
+    output += r.output
+  }
+  log('purged', { slug, ok })
+  return { ok, output: output.slice(-4000) }
+}
+
+// ---- toolchain exec ---------------------------------------------------------------
+
+const IMAGE_RE = /^[a-z0-9][a-z0-9._\/:@-]{0,199}$/
+const tickets = new Map<string, { root: string; images: Set<string>; expires: number }>()
+
+function inside(root: string, p: string) {
+  const r = posix.normalize(root).replace(/\/+$/, '')
+  const n = posix.normalize(p)
+  return n === r || n.startsWith(`${r}/`)
+}
+
+function issueTicket(body: Record<string, unknown>) {
+  const root = typeof body.root === 'string' ? posix.normalize(body.root).replace(/\/+$/, '') : ''
+  const images = Array.isArray(body.images) ? body.images.filter((i): i is string => typeof i === 'string' && IMAGE_RE.test(i)) : []
+  if (!root.startsWith('/') || root.includes('..') || !inside(PROJECTS_DIR, root) || root === posix.normalize(PROJECTS_DIR)) throw new ComposeError(`root must be a folder inside ${PROJECTS_DIR}`)
+  if (!images.length) throw new ComposeError('images: at least one valid image name')
+  if (!PROJECTS_HOST_DIR) throw new ComposeError('PROJECTS_HOST_DIR is not set on host-runner')
+  const ttl = Math.min(Math.max(Number(body.ttlSec) || 6 * 3600, 60), 24 * 3600)
+  for (const [k, t] of tickets) if (t.expires < Date.now()) tickets.delete(k)
+  const ticket = randomBytes(24).toString('hex')
+  tickets.set(ticket, { root, images: new Set(images), expires: Date.now() + ttl * 1000 })
+  log('exec ticket issued', { root, images })
+  return { ok: true, ticket }
+}
+
+async function execTool(req: IncomingMessage) {
+  const m = /^Ticket\s+([0-9a-f]{48})$/i.exec(req.headers.authorization ?? '')
+  const t = m ? tickets.get(m[1]!) : undefined
+  if (!t || t.expires < Date.now()) return { status: 401, body: { ok: false, error: 'invalid or expired toolchain ticket' } }
+  const b = await readBody(req, 1_000_000)
+  const image = String(b.image ?? '')
+  const cwd = typeof b.cwd === 'string' ? posix.normalize(b.cwd) : ''
+  const argv = Array.isArray(b.argv) ? b.argv.filter((a): a is string => typeof a === 'string') : []
+  if (!t.images.has(image)) return { status: 403, body: { ok: false, error: `image ${image} is not allowed by this ticket` } }
+  if (!cwd.startsWith('/') || !inside(t.root, cwd)) return { status: 403, body: { ok: false, error: `cwd must be inside ${t.root}` } }
+  if (!argv.length || !/^[A-Za-z0-9._+-]+$/.test(argv[0]!)) return { status: 400, body: { ok: false, error: 'argv[0] must be a command name' } }
+  const env: string[] = []
+  for (const [k, v] of Object.entries((b.env ?? {}) as Record<string, unknown>).slice(0, 200)) {
+    if (/^[A-Z_][A-Z0-9_]*$/.test(k) && typeof v === 'string' && v.length < 10_000 && k !== 'PATH' && k !== 'HOME') env.push('-e', `${k}=${v}`)
+  }
+  const hostRoot = posix.join(PROJECTS_HOST_DIR, posix.relative(posix.normalize(PROJECTS_DIR), t.root))
+  const hostHome = posix.join(PROJECTS_HOST_DIR, '.toolchain-home')
+  const args = [
+    'run', '--rm', '--user', EXEC_USER, '--network', EXEC_NETWORK,
+    '-v', `${hostRoot}:${t.root}`, '-v', `${hostHome}:/toolchain-home`,
+    '-e', 'HOME=/toolchain-home', '-e', 'CI=1', ...env,
+    '-w', cwd, '--entrypoint', argv[0]!, image, ...argv.slice(1),
+  ]
+  const r = await dockerSplit(args, 60 * 60_000)
+  log('exec', { image, cmd: argv[0], code: r.code })
+  return { status: 200, body: { ok: true, code: r.code, stdout: r.stdout, stderr: r.stderr } }
+}
+
+function dockerSplit(args: string[], timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolveP) => {
+    const child = spawn('docker', args, { stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    const MAX = 4_000_000
+    child.stdout.on('data', (d: Buffer) => (stdout = (stdout + d.toString()).slice(-MAX)))
+    child.stderr.on('data', (d: Buffer) => (stderr = (stderr + d.toString()).slice(-MAX)))
+    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs)
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      resolveP({ code: code ?? 124, stdout, stderr })
+    })
+    child.on('error', (e) => {
+      clearTimeout(timer)
+      resolveP({ code: 127, stdout, stderr: e.message })
+    })
+  })
+}
+
+createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url ?? '/', 'http://x')
+    if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, { ok: true })
+    // Ticket-authorized (the agents hold a ticket, never the host-runner token).
+    if (req.method === 'POST' && url.pathname === '/exec') {
+      const r = await execTool(req)
+      return send(res, r.status, r.body)
+    }
+    if (!authorized(req)) return send(res, 401, { ok: false, error: 'unauthorized' })
+
+    if (req.method === 'POST' && (url.pathname === '/deploy' || url.pathname === '/stop' || url.pathname === '/purge')) {
+      const body = await readBody(req)
+      const slug = validateSlug(body.slug)
+      const env = envOf(body.env)
+      const result = await serially(() => (url.pathname === '/deploy' ? deploy(slug, env) : url.pathname === '/stop' ? stop(slug, env) : purge(slug)))
+      return send(res, result.ok ? 200 : 500, result)
+    }
+    if (req.method === 'POST' && url.pathname === '/exec-ticket') return send(res, 200, issueTicket(await readBody(req)))
+    const m = /^\/status\/([^/]+)$/.exec(url.pathname)
+    if (req.method === 'GET' && m) {
+      const slug = validateSlug(m[1])
+      const r = await docker(['compose', '-p', slug, 'ps', '--format', 'json'], 30_000)
+      return send(res, 200, { ok: r.code === 0, output: r.output })
+    }
+    return send(res, 404, { ok: false, error: 'not found' })
+  } catch (e) {
+    const status = e instanceof ComposeError ? 400 : 500
+    log('request failed', { err: (e as Error).message })
+    return send(res, status, { ok: false, error: (e as Error).message })
+  }
+}).listen(PORT, '0.0.0.0', () => log('host-runner listening', { port: PORT }))

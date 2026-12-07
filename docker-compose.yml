@@ -1,0 +1,131 @@
+# The tunnel, the agents service, host-runner (the only service with the Docker socket)
+# and traefik (routes <slug>.<APPS_DOMAIN> to each app). Postgres is the
+# container already on this box, reached over the external "tonkasource-db" network;
+# apps are reached over "tonkasource-apps" (both made by scripts/setup-network.sh).
+
+name: tonkasource-agents
+
+# Tunnels are compose profiles; pick one with COMPOSE_PROFILES in .env (the installer
+# writes it): cloudflared, ngrok, or neither (your own domain/proxy, or polling only).
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: [cloudflared]
+    command: tunnel --no-autoupdate run
+    environment:
+      # Until the tunnel exists, start only the agents service: docker compose up -d agents
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    restart: unless-stopped
+    depends_on:
+      - agents
+    networks:
+      - default
+
+  # ngrok: a public URL for the agents service (webhooks, dashboard, connector).
+  # NGROK_DOMAIN = a reserved domain, so the URL stays the same.
+  ngrok:
+    image: ngrok/ngrok:latest
+    profiles: [ngrok]
+    entrypoint: ["/bin/sh", "-c"]
+    command: ['exec ngrok http agents:3000 $${NGROK_DOMAIN:+--url=$$NGROK_DOMAIN}']
+    environment:
+      NGROK_AUTHTOKEN: ${NGROK_AUTHTOKEN:-}
+      NGROK_DOMAIN: ${NGROK_DOMAIN:-}
+    restart: unless-stopped
+    depends_on:
+      - agents
+    networks:
+      - default
+
+  agents:
+    build: .
+    image: tonkasource-agents:latest
+    env_file: .env
+    environment:
+      # Paths inside the container; .env values for these are ignored here.
+      DATA_DIR: /app/data
+      LOGS_DIR: /app/logs
+      RUNS_DIR: /app/runs
+      PROJECTS_DIR: /work/projects
+      SECRETS_DIR: /app/data/secrets
+      TEMPLATES_DIR: /app/templates
+      SITE_DIR: /app/site
+      AGENTS_DIR: /app/agents
+      STACKS_DIR: /app/stacks
+      ROLES_DIR: /app/roles
+      HOST_RUNNER_URL: http://host-runner:4000
+      PORT: "3000"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./runs:/app/runs
+      - ${PROJECTS_HOST_DIR:?set PROJECTS_HOST_DIR in .env}:/work/projects
+      - npm-cache:/home/node/.npm
+    ports:
+      - "127.0.0.1:3000:3000"   # local curl only; the internet reaches it through cloudflared
+    restart: unless-stopped
+    networks:
+      - default
+      - tonkasource-db
+
+  host-runner:
+    build: ./host-runner
+    image: tonkasource-host-runner:latest
+    environment:
+      HOST_RUNNER_TOKEN: ${HOST_RUNNER_TOKEN:-}
+      APPS_DOMAIN: ${APPS_DOMAIN:?set APPS_DOMAIN in .env}
+      PROJECTS_DIR: /work/projects
+      SECRETS_DIR: /secrets
+      ROUTES_DIR: /routes
+      # Toolchain containers (/exec): bind mounts need the host path; tests reach Postgres.
+      PROJECTS_HOST_DIR: ${PROJECTS_HOST_DIR:?set PROJECTS_HOST_DIR in .env}
+      EXEC_NETWORK: tonkasource-db
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${PROJECTS_HOST_DIR:?set PROJECTS_HOST_DIR in .env}:/work/projects:ro
+      - ./data/secrets:/secrets:ro
+      - ./routes:/routes
+    restart: unless-stopped
+    networks:
+      - default
+
+  traefik:
+    image: traefik:v3.6
+    command:
+      - --providers.file.directory=/routes
+      - --providers.file.watch=true
+      - --entrypoints.web.address=:80
+      - --ping=true
+      - --log.level=INFO
+    volumes:
+      - ./routes:/routes:ro
+    restart: unless-stopped
+    networks:
+      - default
+      - tonkasource-apps
+
+  # Team server's shared state (TEAM_ROLE=server with TEAM_DATABASE_URL=postgres://team:...@team-db:5432/team).
+  # Only started with `docker compose --profile team-db up -d`; without it the team
+  # server keeps its state in the engine's SQLite.
+  team-db:
+    image: postgres:17-alpine
+    profiles: [team-db]
+    environment:
+      POSTGRES_USER: team
+      POSTGRES_DB: team
+      POSTGRES_PASSWORD: ${TEAM_DB_PASSWORD:-}
+    volumes:
+      - team-db:/var/lib/postgresql/data
+    restart: unless-stopped
+    networks:
+      - default
+
+volumes:
+  npm-cache:
+  team-db:
+
+networks:
+  tonkasource-db:
+    external: true
+  tonkasource-apps:
+    external: true

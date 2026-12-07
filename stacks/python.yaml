@@ -1,0 +1,11 @@
+id: python
+name: Python
+aliases: [python, django, flask, fastapi]
+detect: [pyproject.toml, requirements.txt, setup.py, Pipfile]
+agents: [backend, frontend, db, qa]
+toolchain:
+  - name: Python 3
+    check: python3 --version
+    bins: [python3, python, pip, pip3]
+    image: python:3.12-bookworm
+    install: https://www.python.org/downloads/

@@ -1,0 +1,17 @@
+{
+  "subscriptionId": "00000000-0000-0000-0000-000000000001",
+  "eventType": "workitem.created",
+  "publisherId": "tfs",
+  "resource": {
+    "id": 42,
+    "rev": 1,
+    "fields": {
+      "System.TeamProject": "Anchor ERP",
+      "System.WorkItemType": "User Story",
+      "System.State": "New",
+      "System.Title": "Initialize Anchor ERP",
+      "System.Tags": "autobuild"
+    }
+  },
+  "resourceContainers": { "project": { "id": "p-anchor" } }
+}

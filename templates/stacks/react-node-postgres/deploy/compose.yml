@@ -1,0 +1,19 @@
+# Deployed by tonkasource-agents' host-runner. It validates this file and adds the
+# networks, the env_file with database credentials and the restart policy itself.
+# Not allowed here: volumes, ports, privileged, network_mode, labels, extra networks.
+services:
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/web.Dockerfile
+    expose: ["80"]
+    depends_on: [server]
+  server:
+    build:
+      context: ..
+      dockerfile: deploy/server.Dockerfile
+    expose: ["3000"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s

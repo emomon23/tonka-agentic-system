@@ -1,0 +1,11 @@
+id: node
+name: Node.js
+aliases: [node, nodejs, node.js, javascript, typescript, react, vue, angular, svelte, next.js, nextjs, express, fastify, vite]
+detect: [package.json]
+agents: [backend, frontend, db, qa]
+toolchain:
+  - name: Node.js
+    check: node --version && npm --version
+    bins: [node, npm, npx]
+    image: node:24-bookworm
+    install: https://nodejs.org/en/download

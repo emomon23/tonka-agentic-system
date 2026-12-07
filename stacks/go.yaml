@@ -1,0 +1,11 @@
+id: go
+name: Go
+aliases: [go, golang]
+detect: [go.mod]
+agents: [backend, frontend, db, qa]
+toolchain:
+  - name: Go
+    check: go version
+    bins: [go, gofmt]
+    image: golang:1.24-bookworm
+    install: https://go.dev/dl/

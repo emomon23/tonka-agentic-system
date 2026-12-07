@@ -1,0 +1,132 @@
+# Tonka Agentic System setup
+
+This page is written for a coding agent (Claude Code, Codex CLI, Gemini CLI, …) that a person has asked to "review setup" or "set this up". It is also readable by people.
+
+**Agent: follow these steps in order. Ask the person one question at a time. Never ask them to paste a token, key or password into this chat:** the installer takes secrets itself, through a hidden prompt or a one-time form on their own computer. If they paste one anyway, tell them to revoke it and make a new one.
+
+What gets installed: an engine that reads stories from the team's tracker (Azure DevOps, Jira, GitHub Issues or Google Drive), has AI agents plan, build and test them on a feature branch per story, opens a pull request or merges, and deploys to staging. It runs in Docker on the person's machine.
+
+---
+
+## 1. Check that you can run commands on their computer
+
+You must be able to run shell commands on the person's own computer, not in a cloud sandbox. Run:
+
+```
+git --version
+docker compose version
+pwd
+```
+
+Ask the person to confirm the folder `pwd` printed is on their computer and is where they want the install (a new empty folder is best).
+
+If you cannot run commands, stop and tell them which tool to use instead:
+
+| They are using | Use instead |
+|---|---|
+| Claude Desktop | its **Code** tab |
+| claude.ai in a browser | Claude Code: https://docs.claude.com/en/docs/claude-code/setup |
+| ChatGPT | Codex CLI: https://developers.openai.com/codex/cli |
+| Gemini | Gemini CLI: https://github.com/google-gemini/gemini-cli |
+| Grok or anything else | one of the three above |
+
+Also check `node --version` (22.13 or newer is needed).
+
+If `git` is missing: https://git-scm.com/downloads. If `docker compose` is missing: Docker Desktop (Mac, Windows) https://docs.docker.com/desktop/ or Docker Engine (Linux) https://docs.docker.com/engine/install/. If Node.js is missing or older: https://nodejs.org.
+
+## 2. Get the installer
+
+Make an empty folder for the install and download the installer into it. The folder will hold the answers, the secrets (`.env`, never committed) and the team's own agent packs; it can become the team's own git repo.
+
+```
+mkdir agentic && cd agentic
+curl -fsSLO https://github.com/emomon23/tonka-agentic-system/releases/latest/download/agentic.mjs
+node agentic.mjs version
+```
+
+On Windows PowerShell, use `curl.exe` instead of `curl`. The engine itself runs from published Docker images (`ghcr.io/emomon23/tonka-agentic-system`); nothing is built on their computer.
+
+(Contributors working on the engine itself: `git clone https://github.com/emomon23/tonka-agentic-system.git`, `npm ci`, and run `node installer/agentic.ts` instead of `node agentic.mjs` in that checkout; images are then built from the code.)
+
+## 3. Ask the setup questions
+
+Ask these one at a time, in this order, and keep the answers for step 4. Skip a question when its condition does not hold. Defaults are in brackets.
+
+1. **What is this machine?** `standalone` (everything runs here) [default], `server` (a team's central server: dashboard, connector, merge lock), or `worker` (a developer laptop that joins a team server).
+   - worker: the **team server URL**, and a **name** for this worker.
+2. **Where are the stories?** `ado` (Azure DevOps), `jira`, `github-issues`, or `gdrive` (Google Drive).
+   - ado (or ADO Repos below): the **organization** name, as in `dev.azure.com/<org>`.
+   - jira: the **site URL** (`https://<site>.atlassian.net`) and the **account email** the API token will belong to.
+   - worker: **their own name or email in the tracker** (the worker only takes stories assigned to it).
+3. **Where does the code live?** `github` [default], `ado-repos` (Azure DevOps Repos) or `gitlab`, and the **owner**: GitHub user/org, GitLab group (and URL if self-hosted), or the ADO project that holds the repos.
+4. *(not for workers)* **Owner's email**: who signs in to the dashboard and the Claude connector.
+5. *(not for workers)* **How does work arrive?**
+   - `webhooks`: instant, but needs a public HTTPS address and admin rights in the tracker. Then: **how does the internet reach this machine?** `cloudflared` (Cloudflare Tunnel, free, needs a domain on Cloudflare), `ngrok` (quickest), or `none` (they already have a domain and proxy). Ask for the **public URL** and a **domain for apps** hosted here (each app at `<app>.<domain>`).
+   - `polling` [default]: checks every 60 seconds and works anywhere, even without a public address.
+   - Team workers always poll.
+6. **What starts the architect agent** (it turns a story into tasks)? `on-active` (the story is set Active) [default], `on-save` (a new story is saved), or `on-assignment` (assigned to anyone, or to a named person: ask who).
+7. **What starts the developer agents?** `after-architect` (right after the architect saves the tasks) [default], or `on-active` (when someone sets the story Active).
+8. **When a story's work is done:** `pr` (open a pull request for a person to merge) [default], or `auto` (merge to main when all checks pass).
+9. **When main changes:** `staging` (deploy to a staging site; production is promoted by hand from the dashboard or Claude) [default], or `none`.
+10. **Which tech stacks** do their projects use? `node`, `python`, `dotnet`, `java`, `go`, `ruby`, `php`, or others (comma-separated).
+11. **Spending limit per story** in US dollars [20].
+
+Tell them only stories with the `autobuild` tag are worked on, whatever the triggers.
+
+## 4. Run the installer
+
+Turn the answers into flags (`node agentic.mjs --help` lists all of them). Use `--web` so secrets go through a form in their browser rather than through you. For example:
+
+```
+node agentic.mjs setup --yes --web \
+  --role standalone --tracker jira --jira-url https://acme.atlassian.net --jira-email dev@acme.io \
+  --code-host gitlab --gitlab-namespace acme --owner-email owner@acme.io \
+  --intake polling --tunnel none --architect on-active --build after-architect \
+  --merge pr --deploy staging --stacks node,dotnet --budget 20 \
+  --projects-dir ~/agentic-projects
+```
+
+The installer prints a link like `http://127.0.0.1:PORT/?t=...`. **Ask the person to open it in their browser.** It lists each token they need, where to make it and which permissions to give, and it checks each one as they save. Point them to this table if they get stuck:
+
+| Token | Where | Permissions |
+|---|---|---|
+| Azure DevOps PAT | `https://dev.azure.com/<org>/_usersSettings/tokens` | **This organization only.** Work Items: Read, write & manage; Project and Team: Read; Code: Read, write & manage (only for ADO Repos). Note the expiry date. |
+| Jira API token | https://id.atlassian.com/manage-profile/security/api-tokens | the account whose email they gave |
+| GitHub | https://github.com/settings/personal-access-tokens/new, or leave empty if `gh auth login` is done | Contents, Pull requests, Workflows, Administration (and Issues for GitHub Issues): read and write |
+| GitLab PAT | `<gitlab>/-/user_settings/personal_access_tokens` | `api`, `write_repository` |
+| Anthropic API key | https://console.anthropic.com/settings/keys | also set a monthly spend limit there |
+| Team join code (workers) | the team server's **Team** page, "Add worker" | — |
+| Cloudflare tunnel token | Cloudflare dashboard › Zero Trust › Networks › Tunnels | route the public hostname to `http://agents:3000` and `*.<apps domain>` to `http://traefik:80` |
+| ngrok authtoken | https://dashboard.ngrok.com/get-started/your-authtoken | a reserved domain keeps the URL stable |
+| Owner password (optional) | — | 12+ characters; stored only as a hash. Lets the owner sign in without Google or Microsoft |
+
+Wait for the installer to finish. It writes `agentic.yaml` (the answers, no secrets) and `.env` (secrets, readable only by them), reports on the toolchains, starts the containers, and runs its checks: tokens, the engine's health, reading a story, adding and removing a label on a story that is not tagged `autobuild`, and reaching the code host.
+
+If a check fails, read the message to the person and help fix it; then run `node agentic.mjs verify`.
+
+## 5. Webhooks (only if they chose webhooks)
+
+Register a webhook in the tracker pointing at the engine:
+
+- **Azure DevOps:** Project settings › Service hooks › Web Hooks, events *Work item created* and *Work item updated*, URL `<public url>/webhook`, header `X-Webhook-Secret: <WEBHOOK_SECRET from .env>`. Have the person copy the secret from `.env` themselves.
+- **Jira:** System › Webhooks, URL `<public url>/webhook/jira`, events *Issue created/updated*, secret = `WEBHOOK_SECRET`.
+- **GitHub Issues:** repo or org Settings › Webhooks, URL `<public url>/webhook/github`, content type JSON, secret = `WEBHOOK_SECRET`, events *Issues*.
+
+## 6. Connect Claude (optional, not for workers)
+
+In Claude: Settings › Connectors › Add custom connector, URL `<public url>/claude`. They sign in with the owner email (password, Google or Microsoft). From Claude they can then create projects and stories, see status, change triggers and promote staging to production.
+
+## 7. Try it
+
+Have them create a small story in the tracker, tag it `autobuild`, and trigger it the way they chose in question 6. Progress shows on the story (tags and comments) and on the dashboard (`<public url>`, or http://127.0.0.1:3000 on this machine).
+
+## Changing or removing it
+
+- Change answers: `node agentic.mjs setup --reconfigure` (keeps tokens unless they enter new ones).
+- Check everything again: `node agentic.mjs verify`.
+- Update: download the newest `agentic.mjs` and run `node agentic.mjs setup --reconfigure --yes`; it moves `ENGINE_VERSION` in `.env` and pulls the new images.
+- Remove: `node agentic.mjs uninstall` stops the containers and deletes `.env` (project folders and `data/` stay). Then revoke the tokens at the pages above.
+
+## Team mode in short
+
+One machine runs as `server`; each developer's laptop runs as `worker` with a join code from the server's Team page. Workers poll the tracker with their own token, take only stories assigned to their person, and report progress to the server. A laptop that sleeps resumes the story from its last finished step on the same branch. Merges go through the server's lock one at a time. More: https://github.com/emomon23/tonka-agentic-system/blob/main/docs/TEAM_MODE.md

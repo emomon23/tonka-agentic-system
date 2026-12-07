@@ -1,0 +1,131 @@
+name: release
+
+# A vX.Y.Z tag (matching package.json) publishes:
+#   ghcr.io/<owner>/tonka-agentic-system:X.Y.Z (+ latest)              the engine
+#   ghcr.io/<owner>/tonka-agentic-system-host-runner:X.Y.Z (+ latest)  host-runner
+#   a GitHub release with agentic.mjs (the installer) and its SHA-256
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/tonka-agentic-system
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - id: v
+        run: |
+          v="$(node -p "require('./package.json').version")"
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME does not match package.json $v"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - name: gitleaks
+        run: docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:latest dir /repo --redact --exit-code 1
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: true
+      matrix:
+        image: [engine, host-runner]
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: name
+        run: echo "ref=${IMAGE}${{ matrix.image == 'host-runner' && '-host-runner' || '' }}" >> "$GITHUB_OUTPUT"
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.image == 'host-runner' && 'host-runner' || '.' }}
+          platforms: linux/${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.check.outputs.version }}
+            org.opencontainers.image.licenses=MIT
+          outputs: type=image,name=${{ steps.name.outputs.ref }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
+      - run: |
+          mkdir -p digests
+          d="${{ steps.build.outputs.digest }}"
+          touch "digests/${d#sha256:}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.image }}-${{ matrix.arch }}
+          path: digests/*
+          retention-days: 1
+
+  manifest:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        image: [engine, host-runner]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digests-${{ matrix.image }}-*
+          merge-multiple: true
+          path: digests
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - working-directory: digests
+        run: |
+          ref="${IMAGE}${{ matrix.image == 'host-runner' && '-host-runner' || '' }}"
+          docker buildx imagetools create -t "$ref:${{ needs.check.outputs.version }}" -t "$ref:latest" $(printf "$ref@sha256:%s " *)
+          docker buildx imagetools inspect "$ref:${{ needs.check.outputs.version }}"
+
+  installer:
+    needs: [check, manifest]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build:installer
+      - run: |
+          cd dist-installer
+          [ "$(node agentic.mjs version)" = "${{ needs.check.outputs.version }}" ]
+          sha256sum agentic.mjs > agentic.mjs.sha256
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist-installer/agentic.mjs dist-installer/agentic.mjs.sha256 \
+            --title "Tonka Agentic System ${{ needs.check.outputs.version }}" \
+            --notes "Install: see https://github.com/${{ github.repository }}#set-it-up. Images: ${IMAGE}:${{ needs.check.outputs.version }} and ${IMAGE}-host-runner:${{ needs.check.outputs.version }} (amd64, arm64)."

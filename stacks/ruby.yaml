@@ -1,0 +1,11 @@
+id: ruby
+name: Ruby
+aliases: [ruby, rails, ruby on rails, sinatra]
+detect: [Gemfile]
+agents: [backend, frontend, db, qa]
+toolchain:
+  - name: Ruby and Bundler
+    check: ruby --version && bundle --version
+    bins: [ruby, bundle, gem, rake, rails]
+    image: ruby:3.3-bookworm
+    install: https://www.ruby-lang.org/en/downloads/

@@ -1,0 +1,52 @@
+# Dependencies and build output
+node_modules/
+dist/
+dist-installer/
+build/
+coverage/
+*.tsbuildinfo
+.npm/
+
+# Secrets (keep the example)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+cloudflared/*.json
+
+# Runtime state
+data/
+*.sqlite
+*.sqlite-journal
+*.db
+*.db-journal
+logs/
+*.log
+npm-debug.log*
+runs/
+workspace/
+worktrees/
+tmp/
+
+# Playwright output
+test-results/
+playwright-report/
+
+# Editors and OS
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Traefik route files written by host-runner
+routes/
+
+# Installer output in a checkout (answers; no secrets, but install-specific)
+agentic.yaml
+docker-compose.release.yml

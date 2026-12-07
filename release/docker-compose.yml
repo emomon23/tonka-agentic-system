@@ -1,0 +1,134 @@
+# Tonka Agentic System: an install from the published images (written by the installer).
+# Everything this install knows is in this folder: agentic.yaml (answers), .env (secrets,
+# never commit it), agents/ and stacks/ (your own agent packs, optional), data/ (state).
+#
+#   docker compose up -d          start (COMPOSE_PROFILES in .env picks the tunnel)
+#   docker compose pull && docker compose up -d   update to ENGINE_VERSION in .env
+#
+# Services: agents (the engine), host-runner (the only one with the Docker socket; builds
+# and runs the apps), traefik (routes <app>.<APPS_DOMAIN>), postgres (the apps' databases
+# and test databases), and a tunnel if chosen. Team workers run agents, host-runner, postgres.
+
+name: tonka-agentic
+
+services:
+  agents:
+    image: ${ENGINE_IMAGE:-ghcr.io/emomon23/tonka-agentic-system}:${ENGINE_VERSION:?set ENGINE_VERSION in .env}
+    env_file: .env
+    environment:
+      DATA_DIR: /app/data
+      LOGS_DIR: /app/logs
+      RUNS_DIR: /app/runs
+      PROJECTS_DIR: /work/projects
+      SECRETS_DIR: /app/data/secrets
+      TEMPLATES_DIR: /app/templates
+      AGENTS_DIR: /app/agents
+      STACKS_DIR: /app/stacks
+      ROLES_DIR: /app/roles
+      SITE_DIR: /app/site
+      # Your own agent packs and stacks (this folder's agents/ and stacks/) come first.
+      EXTRA_AGENTS_DIRS: /install/agents
+      EXTRA_STACKS_DIRS: /install/stacks
+      HOST_RUNNER_URL: http://host-runner:4000
+      PORT: "3000"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./runs:/app/runs
+      - ./agents:/install/agents:ro
+      - ./stacks:/install/stacks:ro
+      - ${PROJECTS_HOST_DIR:?set PROJECTS_HOST_DIR in .env}:/work/projects
+      - npm-cache:/home/node/.npm
+    ports:
+      - "127.0.0.1:${ENGINE_PORT:-3000}:3000"
+    depends_on:
+      - postgres
+    restart: unless-stopped
+    networks:
+      - default
+      - tonkasource-db
+
+  host-runner:
+    image: ${ENGINE_IMAGE:-ghcr.io/emomon23/tonka-agentic-system}-host-runner:${ENGINE_VERSION:?set ENGINE_VERSION in .env}
+    environment:
+      HOST_RUNNER_TOKEN: ${HOST_RUNNER_TOKEN:-}
+      APPS_DOMAIN: ${APPS_DOMAIN:-localhost}
+      PROJECTS_DIR: /work/projects
+      SECRETS_DIR: /secrets
+      ROUTES_DIR: /routes
+      PROJECTS_HOST_DIR: ${PROJECTS_HOST_DIR:?set PROJECTS_HOST_DIR in .env}
+      EXEC_NETWORK: tonkasource-db
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${PROJECTS_HOST_DIR:?set PROJECTS_HOST_DIR in .env}:/work/projects:ro
+      - ./data/secrets:/secrets:ro
+      - ./routes:/routes
+    restart: unless-stopped
+    networks:
+      - default
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: ${PG_ADMIN_PASSWORD:?set PG_ADMIN_PASSWORD in .env}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    restart: unless-stopped
+    networks:
+      tonkasource-db:
+        aliases: [postgres]
+
+  traefik:
+    image: traefik:v3.6
+    command:
+      - --providers.file.directory=/routes
+      - --providers.file.watch=true
+      - --entrypoints.web.address=:80
+      - --ping=true
+      - --log.level=INFO
+    volumes:
+      - ./routes:/routes:ro
+    ports:
+      # Apps on this computer: http://<app>.localhost:8080 (APPS_DOMAIN=localhost).
+      - "127.0.0.1:${APPS_PORT:-8080}:80"
+    restart: unless-stopped
+    networks:
+      - default
+      - tonkasource-apps
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: [cloudflared]
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    restart: unless-stopped
+    depends_on:
+      - agents
+    networks:
+      - default
+
+  ngrok:
+    image: ngrok/ngrok:latest
+    profiles: [ngrok]
+    entrypoint: ["/bin/sh", "-c"]
+    command: ['exec ngrok http agents:3000 $${NGROK_DOMAIN:+--url=$$NGROK_DOMAIN}']
+    environment:
+      NGROK_AUTHTOKEN: ${NGROK_AUTHTOKEN:-}
+      NGROK_DOMAIN: ${NGROK_DOMAIN:-}
+    restart: unless-stopped
+    depends_on:
+      - agents
+    networks:
+      - default
+
+volumes:
+  npm-cache:
+  postgres:
+
+networks:
+  # Fixed names: host-runner attaches each app to them. The installer creates them.
+  tonkasource-db:
+    external: true
+  tonkasource-apps:
+    external: true

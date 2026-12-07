@@ -1,0 +1,6 @@
+# Agent pack: see agents/README.md
+name: architect
+description: "Plans a story: writes the contract (tasks per tier, API, data, acceptance) and may split big stories."
+status: ready
+# Stacks this agent works with ("any" = stack-neutral; project skills add the stack details).
+stacks: [any]

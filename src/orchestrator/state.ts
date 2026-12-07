@@ -1,0 +1,104 @@
+import {
+  assigneeMatches,
+  effectiveTriggers,
+  isAssigned,
+  isDefaultTriggers,
+  OPEN_STATE_KINDS,
+  type ProjectTriggers,
+} from '../project/triggers.js'
+import { hasTag, type Story } from '../tracker/types.js'
+
+// The orchestrator's state machine. Pure: (story, trigger config) -> next action.
+// State lives in the story's tags so it survives restarts.
+
+export const TAGS = {
+  architected: 'agent:architected',
+  building: 'agent:building',
+  qa: 'agent:qa',
+  shipped: 'agent:shipped',
+  needsInfo: 'agent:needs-info',
+  blocked: 'agent:blocked',
+  stop: 'agent:stop',
+  // The architect split this story into smaller stories; it is not built itself.
+  split: 'agent:split',
+} as const
+
+export type StageAction = 'architect' | 'build' | 'qa'
+
+export type Decision =
+  | { action: StageAction; reason: string }
+  | { action: 'none'; reason: string }
+
+export interface Trigger {
+  tag: string
+  state: string
+  assignee?: string
+}
+
+// Shown in messages; each tracker has its own name for it (ADO: "User Story").
+export const STORY_TYPE = 'story'
+
+export function storyFacts(s: Story) {
+  return { type: s.type, kind: s.kind, state: s.state, stateKind: s.stateKind, tags: s.tags, assignedTo: s.assignee }
+}
+
+// `gates` are the project's triggers (src/project/triggers.ts). Without them (or with the
+// defaults) this is the original single gate: tag + state (+ optional assignee) for every stage.
+export function decide(wi: Story, trigger: Trigger, gates?: ProjectTriggers): Decision {
+  const f = storyFacts(wi)
+  const none = (reason: string): Decision => ({ action: 'none', reason })
+  const g = gates ?? effectiveTriggers(null, trigger)
+  const legacy = isDefaultTriggers(g)
+
+  if (f.kind !== 'story') return none(`work item type is "${f.type}", not a story`)
+  if (hasTag(f.tags, TAGS.stop)) return none('agent:stop (kill switch)')
+  if (!hasTag(f.tags, trigger.tag)) return none(`no "${trigger.tag}" tag`)
+  const state = f.state.toLowerCase()
+  const isActive = state === trigger.state.toLowerCase()
+  if (legacy) {
+    if (!isActive) return none(`state is "${f.state}", trigger needs "${trigger.state}"`)
+    const want = g.architect.assignee
+    if (want && !assigneeMatches(wi.assignee, want)) return none(`not assigned to ${want}`)
+  } else {
+    const open = isActive || (OPEN_STATE_KINDS as readonly string[]).includes(f.stateKind)
+    if (!open) return none(`state is "${f.state}"; agents only work on New or Active stories`)
+  }
+
+  // Precedence: terminal / waiting tags first, then the furthest stage reached.
+  if (hasTag(f.tags, TAGS.shipped)) return none('already shipped')
+  if (hasTag(f.tags, TAGS.blocked)) return none('blocked; waiting for a human')
+  if (hasTag(f.tags, TAGS.needsInfo)) return none('needs info; waiting for a human')
+  if (hasTag(f.tags, TAGS.qa)) return { action: 'qa', reason: 'QA / fix loop in progress' }
+  if (hasTag(f.tags, TAGS.building)) return { action: 'build', reason: 'implementers in progress' }
+  if (hasTag(f.tags, TAGS.architected)) {
+    if (!buildGateOpen(wi, trigger, g)) return none('planned; dev & QA start when the story is set Active')
+    return { action: 'build', reason: 'architected; start implementers' }
+  }
+  if (legacy) return { action: 'architect', reason: 'new autobuild story' }
+
+  switch (g.architect.on) {
+    case 'on-active':
+      if (!isActive) return none(`architect starts when the story is ${trigger.state}`)
+      if (g.architect.assignee && !assigneeMatches(wi.assignee, g.architect.assignee)) {
+        return none(`not assigned to ${g.architect.assignee}`)
+      }
+      return { action: 'architect', reason: 'autobuild story is Active' }
+    case 'on-save':
+      return { action: 'architect', reason: 'new autobuild story saved' }
+    case 'on-assignment': {
+      const want = g.architect.assignee
+      if (want) {
+        if (!assigneeMatches(wi.assignee, want)) return none(`architect starts when the story is assigned to ${want}`)
+        return { action: 'architect', reason: `story assigned to ${want}` }
+      }
+      if (!isAssigned(wi.assignee)) return none('architect starts when the story is assigned')
+      return { action: 'architect', reason: 'story assigned' }
+    }
+  }
+}
+
+// Whether the dev/QA agents may start on an architected story.
+export function buildGateOpen(wi: Story, trigger: Pick<Trigger, 'state'>, g: ProjectTriggers): boolean {
+  if (g.build.on === 'after-architect') return true
+  return wi.state.toLowerCase() === trigger.state.toLowerCase()
+}

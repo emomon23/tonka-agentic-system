@@ -1,0 +1,201 @@
+import { appendFile, mkdir, readFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { isAbsolute, join, relative, resolve } from 'node:path'
+import { rolePrompt } from './packs.js'
+import { query, type HookCallback, type Options, type SDKMessage } from '@anthropic-ai/claude-agent-sdk'
+
+// Runs one agent role as a real Claude Code agent (Claude Agent SDK) inside a project
+// folder. The container is the sandbox; on top of that:
+//  - file writes (Write/Edit/MultiEdit/NotebookEdit) are limited to the role's paths
+//  - the agent's environment carries only what it needs (no ADO/GitHub/tunnel secrets)
+//  - spend is capped (maxBudgetUsd) and turns are capped
+
+export interface AgentRunInput {
+  role: string
+  cwd: string
+  prompt: string
+  allowedPaths: string[] // globs relative to cwd; ['**'] = anywhere in the project
+  agentDirs: string[] // agent pack search path (src/agents/packs.ts)
+  skillFiles?: string[] // absolute paths, appended to the system prompt
+  model: string
+  apiKey: string
+  budgetUsd: number
+  maxTurns?: number
+  extraEnv?: Record<string, string>
+  transcriptFile: string
+  signal?: AbortSignal
+}
+
+export interface AgentRunResult {
+  status: 'ready' | 'blocked'
+  summary: string
+  filesChanged: string[]
+  costUsd: number
+  turns: number
+  subtype: string
+  // The agent's full final JSON report (e.g. the architect's tiers and questions).
+  report: Record<string, unknown>
+}
+
+export type AgentRunner = (input: AgentRunInput) => Promise<AgentRunResult>
+
+// ---- path guard ---------------------------------------------------------------
+
+function globToRegExp(glob: string): RegExp {
+  let re = ''
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i]!
+    if (c === '*') {
+      if (glob[i + 1] === '*') {
+        i++
+        if (glob[i + 1] === '/') {
+          i++
+          re += '(?:.*/)?'
+        } else re += '.*'
+      } else re += '[^/]*'
+    } else if (c === '?') re += '[^/]'
+    else re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+  }
+  return new RegExp(`^${re}$`)
+}
+
+export function pathAllowed(cwd: string, filePath: string, allowed: string[]): boolean {
+  const abs = isAbsolute(filePath) ? filePath : resolve(cwd, filePath)
+  const rel = relative(cwd, abs).split('\\').join('/')
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return false
+  if (rel === '.git' || rel.startsWith('.git/')) return false
+  return allowed.some((g) => globToRegExp(g).test(rel))
+}
+
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit'])
+
+export function pathGuardHook(cwd: string, allowed: string[]): HookCallback {
+  return async (input) => {
+    if (input.hook_event_name !== 'PreToolUse' || !WRITE_TOOLS.has(input.tool_name)) return {}
+    const ti = (input.tool_input ?? {}) as { file_path?: string; notebook_path?: string }
+    const target = ti.file_path ?? ti.notebook_path
+    if (target && pathAllowed(cwd, target, allowed)) return {}
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: `This role may only write to: ${allowed.join(', ')} (inside the project). ${target ?? '(no path)'} is outside that.`,
+      },
+    }
+  }
+}
+
+// Tools that run in Docker images through shims (src/toolchain): tell the agent where they
+// are, in case its shell resets PATH.
+function toolchainNote(env: Record<string, string> = {}): string {
+  const dir = env.TOOLCHAIN_BIN
+  if (!dir) return ''
+  return `\n\nSome of this project's build tools run in containers through commands in ${dir} (already first on PATH). If a build tool is "not found", run it as ${dir}/<tool> or start the command with \`export PATH="${dir}:$PATH";\`. These commands do not read stdin.`
+}
+
+// ---- environment -------------------------------------------------------------
+
+// Only these reach the agent's process. Everything else in process.env (ADO_PAT,
+// GITHUB_TOKEN, TUNNEL_TOKEN, WEBHOOK_SECRET, ADMIN_TOKEN, PROVISION_DATABASE_URL, ...)
+// is left out.
+export function agentEnv(apiKey: string, extra: Record<string, string> = {}): Record<string, string> {
+  const base: Record<string, string> = {
+    PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+    HOME: process.env.HOME ?? '/home/node',
+    LANG: 'C.UTF-8',
+    CI: '1',
+    ANTHROPIC_API_KEY: apiKey,
+  }
+  return { ...base, ...extra }
+}
+
+// ---- result parsing ------------------------------------------------------------
+
+export function parseAgentReport(text: string): {
+  status?: 'ready' | 'blocked'
+  summary?: string
+  filesChanged?: string[]
+  raw?: Record<string, unknown>
+} {
+  const blocks = [...text.matchAll(/```json\s*([\s\S]*?)```/g)].map((m) => m[1]!)
+  for (const b of blocks.reverse()) {
+    try {
+      const o = JSON.parse(b) as { status?: string; summary?: string; filesChanged?: unknown }
+      if (o.status === 'ready' || o.status === 'blocked') {
+        return {
+          raw: o as Record<string, unknown>,
+          status: o.status,
+          summary: typeof o.summary === 'string' ? o.summary : undefined,
+          filesChanged: Array.isArray(o.filesChanged) ? o.filesChanged.filter((f): f is string => typeof f === 'string') : undefined,
+        }
+      }
+    } catch {
+      /* not JSON */
+    }
+  }
+  return {}
+}
+
+const REPORT_INSTRUCTIONS = `
+
+When you are finished, end your final message with a fenced JSON block exactly like:
+\`\`\`json
+{"status": "ready" | "blocked", "summary": "<2-6 sentences: what you built or why you are blocked>", "filesChanged": ["path", "..."]}
+\`\`\`
+Use "blocked" only if you cannot complete the task (missing information, impossible requirement); say why in the summary.`
+
+// ---- runner --------------------------------------------------------------------
+
+export const runAgent: AgentRunner = async (input) => {
+  const role = rolePrompt(input.agentDirs, input.role)
+  const skills = await Promise.all(
+    [...role.skillFiles, ...(input.skillFiles ?? [])].filter((f) => existsSync(f)).map((f) => readFile(f, 'utf8')),
+  )
+  const append = [role.prompt, ...skills.map((s) => `\n---\n${s}`)].join('\n')
+
+  const abort = new AbortController()
+  input.signal?.addEventListener('abort', () => abort.abort())
+
+  const options: Options = {
+    cwd: input.cwd,
+    model: input.model,
+    systemPrompt: { type: 'preset', preset: 'claude_code', append },
+    settingSources: [],
+    permissionMode: 'bypassPermissions',
+    allowDangerouslySkipPermissions: true,
+    disallowedTools: ['WebSearch'],
+    maxTurns: input.maxTurns ?? 150,
+    maxBudgetUsd: input.budgetUsd,
+    env: agentEnv(input.apiKey, input.extraEnv),
+    abortController: abort,
+    hooks: {
+      PreToolUse: [{ matcher: 'Write|Edit|MultiEdit|NotebookEdit', hooks: [pathGuardHook(input.cwd, input.allowedPaths)] }],
+    },
+  }
+
+  await mkdir(join(input.transcriptFile, '..'), { recursive: true })
+  let finalText = ''
+  let cost = 0
+  let turns = 0
+  let subtype = 'unknown'
+  for await (const msg of query({ prompt: input.prompt + toolchainNote(input.extraEnv) + REPORT_INSTRUCTIONS, options }) as AsyncIterable<SDKMessage>) {
+    await appendFile(input.transcriptFile, JSON.stringify(msg) + '\n')
+    if (msg.type === 'result') {
+      cost = msg.total_cost_usd
+      turns = msg.num_turns
+      subtype = msg.subtype
+      if (msg.subtype === 'success') finalText = msg.result
+    }
+  }
+
+  const report = parseAgentReport(finalText)
+  return {
+    status: subtype === 'success' && report.status !== 'blocked' ? 'ready' : 'blocked',
+    summary: report.summary ?? (subtype === 'success' ? finalText.slice(-1500) : `agent stopped: ${subtype}`),
+    filesChanged: report.filesChanged ?? [],
+    costUsd: cost,
+    turns,
+    subtype,
+    report: report.raw ?? {},
+  }
+}

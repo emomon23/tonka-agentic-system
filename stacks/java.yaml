@@ -1,0 +1,11 @@
+id: java
+name: Java
+aliases: [java, spring, spring boot, maven, gradle, kotlin]
+detect: [pom.xml, build.gradle, build.gradle.kts]
+agents: [backend, frontend, db, qa]
+toolchain:
+  - name: JDK and Maven
+    check: java -version && mvn -version
+    bins: [java, javac, mvn]
+    image: maven:3.9-eclipse-temurin-17
+    install: https://adoptium.net/

@@ -1,0 +1,6 @@
+# Agent pack: see agents/README.md
+name: frontend
+description: "Implements the user interface of a story from its contract."
+status: ready
+# Stacks this agent works with ("any" = stack-neutral; project skills add the stack details).
+stacks: [any]

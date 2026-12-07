@@ -1,0 +1,11 @@
+id: php
+name: PHP
+aliases: [php, laravel, symfony, wordpress]
+detect: [composer.json, "*.php"]
+agents: [backend, frontend, db, qa]
+toolchain:
+  - name: PHP and Composer
+    check: php --version && composer --version
+    bins: [php, composer]
+    image: composer:2
+    install: https://www.php.net/downloads

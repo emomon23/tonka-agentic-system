@@ -1,0 +1,11 @@
+id: dotnet
+name: .NET
+aliases: [.net, dotnet, "c#", csharp, asp.net core, aspnet core, blazor]
+detect: ["*.csproj", "*.sln", "*.fsproj", global.json]
+agents: [backend, frontend, db, qa]
+toolchain:
+  - name: .NET SDK
+    check: dotnet --version
+    bins: [dotnet]
+    image: mcr.microsoft.com/dotnet/sdk:8.0
+    install: https://dotnet.microsoft.com/download

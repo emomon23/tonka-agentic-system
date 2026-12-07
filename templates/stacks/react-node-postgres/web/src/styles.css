@@ -1,0 +1,12 @@
+:root {
+  --bg: #ffffff;
+  --text: #1a1a1a;
+  --muted: #5c5c5c;
+  font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #121212; --text: #f2f2f2; --muted: #b0b0b0; }
+}
+body { margin: 0; background: var(--bg); color: var(--text); }
+.page { max-width: 960px; margin: 0 auto; padding: 48px 16px; }
+.status { color: var(--muted); }

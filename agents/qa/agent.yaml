@@ -1,0 +1,6 @@
+# Agent pack: see agents/README.md
+name: qa
+description: "Writes the tests from the contract, then runs them and reports failures for the fix loop."
+status: ready
+# Stacks this agent works with ("any" = stack-neutral; project skills add the stack details).
+stacks: [any]
