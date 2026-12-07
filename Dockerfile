@@ -25,11 +25,18 @@ RUN apt-get update \
 # Language runtimes, so the agents can build and test projects in any of the supported
 # stacks (Node is the base image): Python, .NET 8, Java 17 + Maven, Go.
 ARG GO_VERSION=1.23.4
+# .NET: Microsoft's apt package on amd64; on arm64 (no Debian packages) their install script.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends python3 python3-venv python3-pip openjdk-17-jdk-headless maven \
- && curl -fsSL https://packages.microsoft.com/config/debian/12/packages-microsoft-prod.deb -o /tmp/ms.deb \
- && dpkg -i /tmp/ms.deb && rm /tmp/ms.deb \
- && apt-get update && apt-get install -y --no-install-recommends dotnet-sdk-8.0 \
+ && apt-get install -y --no-install-recommends python3 python3-venv python3-pip openjdk-17-jdk-headless maven libicu72 \
+ && if [ "$(dpkg --print-architecture)" = amd64 ]; then \
+      curl -fsSL https://packages.microsoft.com/config/debian/12/packages-microsoft-prod.deb -o /tmp/ms.deb \
+      && dpkg -i /tmp/ms.deb && rm /tmp/ms.deb \
+      && apt-get update && apt-get install -y --no-install-recommends dotnet-sdk-8.0; \
+    else \
+      curl -fsSL https://builds.dotnet.microsoft.com/dotnet/scripts/v1/dotnet-install.sh -o /tmp/dotnet-install.sh \
+      && bash /tmp/dotnet-install.sh --channel 8.0 --install-dir /usr/share/dotnet && rm /tmp/dotnet-install.sh \
+      && ln -s /usr/share/dotnet/dotnet /usr/bin/dotnet; \
+    fi \
  && rm -rf /var/lib/apt/lists/* \
  && curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-$(dpkg --print-architecture).tar.gz" | tar -C /usr/local -xz
 ENV PATH="/usr/local/go/bin:${PATH}" DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 PIP_BREAK_SYSTEM_PACKAGES=1
