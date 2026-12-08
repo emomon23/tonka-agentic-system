@@ -54,6 +54,8 @@ export interface ConnectorDeps {
     test(projectId: string, url: string, headers: string): Promise<{ ok: boolean; lines: string[] }>
   }
   sleep?: (ms: number) => Promise<void> // retry waits (tests pass a no-op)
+  // Azure DevOps projects in the recycle bin: their names cannot be reused yet.
+  deletedProjects?: () => Promise<{ name: string }[]>
   demo?: {
     running(adoProjectId: string): number[]
     describe(t: DemoTarget): Promise<string[]>
@@ -207,7 +209,16 @@ export class ConnectorTools {
     const resuming = earlier && earlier.email === u.email ? earlier : undefined
     const existing = (await this.d.ado.listProjects()).find((p) => p.name.toLowerCase() === name.toLowerCase() || slugify(p.name) === slug)
     if (existing && !(resuming && (!resuming.projectId || resuming.projectId === existing.id))) {
-      throw new ToolError(`A project named "${existing.name}" already exists.`)
+      throw new ToolError(`A project named "${existing.name}" already exists. Use a different name.`)
+    }
+    if (!resuming && a.tracker !== 'gdrive' && this.d.deletedProjects) {
+      const sameName = (p: { name: string }) => p.name.toLowerCase() === name.toLowerCase() || slugify(p.name) === slug
+      const binned = (await this.d.deletedProjects().catch(() => [])).find(sameName)
+      if (binned) {
+        throw new ToolError(
+          `A project named "${binned.name}" already exists in the Azure DevOps recycle bin (deleted projects stay there for 28 days). Use a different name.`,
+        )
+      }
     }
 
     // createRepo: false = no GitHub repo for now; the app lives in local git on the agents

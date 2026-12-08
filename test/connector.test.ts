@@ -233,6 +233,19 @@ describe('create_project when Azure DevOps fails part way', () => {
     expect(out).toContain('Webhook check FAILED:\n  Test event: delivery failed (HTTP 502).')
   })
 
+  it('refuses a name that is in use or in the Azure DevOps recycle bin', async () => {
+    const t = setup({ deletedProjects: async () => [{ name: 'Old Lamps' }] })
+    await expect(t.tools.createProject(OWNER, { name: 'yachtyo', description: 'x' })).rejects.toThrow('A project named "YachtYo" already exists. Use a different name.')
+    await expect(t.tools.createProject(OWNER, { name: 'old-lamps', description: 'x' })).rejects.toThrow(
+      'A project named "Old Lamps" already exists in the Azure DevOps recycle bin (deleted projects stay there for 28 days). Use a different name.',
+    )
+    expect(t.repos).toEqual([])
+    expect(t.ado.writes).toEqual([])
+    // Drive projects are not Azure DevOps projects; a failed bin lookup does not block.
+    const u = setup({ deletedProjects: async () => Promise.reject(new Error('down')) })
+    expect(await u.tools.createProject(OWNER, { name: 'Old Lamps', description: 'x' })).toContain('Created Old Lamps')
+  })
+
   it('test_webhooks re-adds missing webhooks and runs the test', async () => {
     const { t, tested } = withChecks()
     const out = await t.tools.testWebhooks(OWNER, 'YachtYo')

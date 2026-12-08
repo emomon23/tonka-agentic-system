@@ -239,6 +239,7 @@ async function main() {
       if (!r) throw new Error(`story #${storyId} not found`)
       if (enqueue(db, { eventType: 'workitem.created', workItemId: storyId, rev: r.rev, projectIdHint: projectId }) !== null) kickWorker()
     },
+    deletedProjects: () => adoClient.listDeletedProjects!(),
     webhooks: {
       list: (projectId) => adoClient.listWorkItemHooks!(projectId),
       test: (projectId, url, headers) =>

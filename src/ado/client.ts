@@ -53,6 +53,8 @@ export interface AdoClient {
   createWorkItem(projectName: string, type: string, fields: Record<string, unknown>, parentId?: number): Promise<{ id: number }>
   // Phase 5 (connector):
   listProjects(): Promise<AdoProject[]>
+  // Deleted projects still in the recycle bin (kept 28 days; their names stay taken).
+  listDeletedProjects?(): Promise<AdoProject[]>
   createProject(name: string, description: string, processName?: string): Promise<AdoProject>
   deleteProject(id: string): Promise<void>
   createWorkItemHook(projectId: string, eventType: 'workitem.created' | 'workitem.updated', url: string, headers: string): Promise<void>
@@ -179,6 +181,11 @@ export function createAdoClient(opts: { org: string; pat: string; fetchImpl?: Fe
         body: ops,
       })
       return { id: wi.id }
+    },
+
+    async listDeletedProjects() {
+      const data = await call<{ value: AdoProject[] }>(`${root}/_apis/projects?stateFilter=deleted&$top=500&${API}`)
+      return data.value.map((p) => ({ id: p.id, name: p.name }))
     },
 
     async listProjects() {
