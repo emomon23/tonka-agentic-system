@@ -323,7 +323,7 @@ export function buildMcpServer(email: string, tools: ConnectorTools, store: Conn
     {
       title: 'Create a project',
       description:
-        'For a DEMO project, first load and follow the demo playbook (get_playbook "demo"): ask all its questions, one at a time, before calling this. Demo projects take two calls: the first returns a summary and a confirm code; create only after the user confirms. Create (bootstrap) a new project: an Azure DevOps project with webhooks to the agents (or, with tracker gdrive, a Google Drive folder whose stories are Google Docs), a private GitHub repo (unless createRepo is false), and story #1 to initialize it. The agents then scaffold, build and host it. Only call this when the user clearly asks for a NEW project. If it is for a client, pass their email as owner: they are registered as a client and can then use this project from Claude.',
+        'For a DEMO project, first load and follow the demo playbook (get_playbook "demo"): ask all its questions, one at a time, before calling this. Demo projects take two calls: the first returns a summary and a confirm code; create only after the user confirms. Create (bootstrap) a new project: an Azure DevOps project with webhooks to the agents (or, with tracker gdrive, a Google Drive folder whose stories are Google Docs), a private GitHub repo (unless createRepo is false), and story #1 to initialize it. The agents then scaffold, build and host it. Only call this when the user clearly asks for a NEW project. If it is for a client, pass their email as owner: they are registered as a client and can then use this project from Claude. If it reports that it stopped part way, call it again with the same values: it finishes what was started (do not work around it with create_story). The result says whether the webhooks were tested and work.',
       inputSchema: {
         name: z.string().describe('Project name, e.g. "Anchor ERP"'),
         description: z.string().describe('What the app is and what the first page should show'),
@@ -556,6 +556,18 @@ export function buildMcpServer(email: string, tools: ConnectorTools, store: Conn
       inputSchema: { project, sha: z.string().optional().describe('A commit id; default: what is on staging now') },
     },
     wrap('promote_to_production', (a: { project: string; sha?: string }) => tools.promoteToProduction(email, a.project, a.sha)),
+  )
+  server.registerTool(
+    'test_webhooks',
+    {
+      title: 'Test a project\'s webhooks',
+      description:
+        'Check that an Azure DevOps project\'s webhooks to the agents exist and work: re-adds missing ones, then has Azure DevOps send ' +
+        'a test event (as the Test button on its Service hooks page does) and confirms the agents received it. ' +
+        'Use it when stories in a project are not being picked up. Only the ' + brand.operator + ' owner, admins and the project owner may.',
+      inputSchema: { project },
+    },
+    wrap('test_webhooks', (a: { project: string }) => tools.testWebhooks(email, a.project)),
   )
   server.registerTool(
     'pause_project',

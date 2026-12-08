@@ -157,6 +157,94 @@ describe('connector tools and access', () => {
   })
 })
 
+describe('create_project when Azure DevOps fails part way', () => {
+  const passing = (msg: string) => Object.assign(new Error(msg), { status: 500 })
+  function withChecks(o: { testOk?: boolean } = {}) {
+    const kicked: string[] = []
+    const tested: string[] = []
+    const t = setup({
+      sleep: async () => {},
+      kickoff: async (pid, story) => void kicked.push(`${pid} #${story}`),
+      webhooks: {
+        list: async (pid) => t.ado.writes.filter((w) => w.startsWith(`hook ${pid} `)).map((w) => ({ eventType: w.split(' ')[2]!, url: `${BASE}/webhook` })),
+        test: async (pid) => (tested.push(pid), o.testOk === false ? { ok: false, lines: ['Test event: delivery failed (HTTP 502).'] } : { ok: true, lines: ['ok'] }),
+      },
+    })
+    return { t, kicked, tested }
+  }
+
+  it('retries a passing webhook error, queues the first story and reports the webhook test', async () => {
+    const { t, kicked, tested } = withChecks()
+    const real = t.ado.raw.createWorkItemHook
+    let fails = 2
+    t.ado.raw.createWorkItemHook = async (...a) => (fails-- > 0 ? Promise.reject(passing('ADO POST 500: TF400898: An Internal Error Occurred.')) : real(...a))
+    const out = await t.tools.createProject(OWNER, { name: 'Lamp Shop', description: 'Lamps.' })
+    expect(t.ado.writes.filter((w) => w.startsWith('hook'))).toHaveLength(2)
+    expect(out).toContain('Webhooks checked: Azure DevOps sent a test event and the agents received it')
+    expect(out).toMatch(/Story #\d+ "Initialize Lamp Shop" .*queued for the agents/)
+    expect(kicked).toHaveLength(1)
+    expect(tested).toEqual(['p-lamp-shop'])
+    expect(await t.tools.listProjects(OWNER)).toContain('Lamp Shop')
+  })
+
+  it('finishes a project that stopped part way when called again, without making anything twice', async () => {
+    const { t, kicked } = withChecks()
+    const realCreate = t.ado.client.createStory.bind(t.ado.client)
+    t.ado.client.createStory = async () => Promise.reject(Object.assign(new Error('ADO POST 503: unavailable'), { status: 400 }))
+    const first = await t.tools.createProject(OWNER, { name: 'Lamp Shop', description: 'Lamps.' }).catch((e: Error) => e.message)
+    expect(first).toContain('Creating Lamp Shop stopped part way: ADO POST 503')
+    expect(first).toContain('Made so far: GitHub repo https://github.com/acme-dev/lamp-shop; project "Lamp Shop"')
+    expect(first).toContain('Call create_project again with the same name')
+    expect(kicked).toEqual([])
+
+    t.ado.client.createStory = realCreate
+    const second = await t.tools.createProject(OWNER, { name: 'Lamp Shop', description: 'Lamps.' })
+    expect(second).toContain('Finished creating Lamp Shop')
+    expect(t.repos).toEqual(['lamp-shop'])
+    expect(t.ado.writes.filter((w) => w === 'project Lamp Shop')).toHaveLength(1)
+    expect(t.ado.writes.filter((w) => w.startsWith('hook'))).toHaveLength(2)
+    expect(kicked).toHaveLength(1)
+    // Done: a third call is an ordinary duplicate again.
+    await expect(t.tools.createProject(OWNER, { name: 'Lamp Shop', description: 'Lamps.' })).rejects.toThrow('already exists')
+  })
+
+  it('does not take over a same-named project someone else started', async () => {
+    const { t } = withChecks()
+    t.tools.registerUser(OWNER, JOE)
+    t.ado.client.createStory = async () => Promise.reject(new Error('boom'))
+    await expect(t.tools.createProject(OWNER, { name: 'Lamp Shop', description: 'x' })).rejects.toThrow('stopped part way')
+    await expect(t.tools.createProject(JOE, { name: 'Lamp Shop', description: 'x' })).rejects.toThrow('already exists')
+  })
+
+  it('still creates and starts the project when the webhooks cannot be registered, and says so', async () => {
+    const { t, kicked, tested } = withChecks()
+    t.ado.raw.createWorkItemHook = async () => Promise.reject(passing('ADO POST 500: TF400898'))
+    const out = await t.tools.createProject(OWNER, { name: 'Lamp Shop', description: 'Lamps.' })
+    expect(out).toContain('Webhook check FAILED')
+    expect(out).toContain('Registering the webhooks failed: ADO POST 500: TF400898')
+    expect(out).toContain('Call test_webhooks')
+    expect(kicked).toHaveLength(1)
+    expect(tested).toEqual([])
+  })
+
+  it('reports a failed webhook test without failing the project', async () => {
+    const { t } = withChecks({ testOk: false })
+    const out = await t.tools.createProject(OWNER, { name: 'Lamp Shop', description: 'Lamps.' })
+    expect(out).toContain('Webhook check FAILED:\n  Test event: delivery failed (HTTP 502).')
+  })
+
+  it('test_webhooks re-adds missing webhooks and runs the test', async () => {
+    const { t, tested } = withChecks()
+    const out = await t.tools.testWebhooks(OWNER, 'YachtYo')
+    expect(out).toContain('Re-added missing webhooks: workitem.created, workitem.updated.')
+    expect(tested).toEqual(['p-yy'])
+    const again = await t.tools.testWebhooks(OWNER, 'YachtYo')
+    expect(again).not.toContain('Re-added')
+    t.tools.registerUser(OWNER, JOE)
+    await expect(t.tools.testWebhooks(JOE, 'YachtYo')).rejects.toThrow()
+  })
+})
+
 const JESSY = 'jessy@clientco.example'
 const TEAMMATE = 'sam@clientco.example'
 

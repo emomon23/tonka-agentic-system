@@ -1,3 +1,4 @@
+import { adoTestNotificationId, noteTestNotification } from '../ado/hookcheck.js'
 import { escapeHtml } from '../util/html.js'
 import Fastify, { LogController, type FastifyReply, type FastifyRequest } from 'fastify'
 import type { DatabaseSync } from 'node:sqlite'
@@ -73,6 +74,14 @@ export function buildServer(deps: ServerDeps) {
     if (!secretMatches(req.headers['x-webhook-secret'], deps.webhookSecret)) {
       req.log.warn({ ip: req.ip }, 'webhook rejected: bad or missing secret')
       return reply.code(401).send({ error: 'unauthorized' })
+    }
+    // Azure DevOps "Test" sends a fixed sample (work item #5 in "FabrikamCloud"): never queue
+    // it; answer 200 so the Test button shows success, and note it for test_webhooks.
+    const testId = adoTestNotificationId(req.body)
+    if (testId !== null) {
+      noteTestNotification(testId)
+      req.log.info({ notificationId: testId }, 'Azure DevOps test event received (not queued)')
+      return reply.code(200).send({ test: true, received: true })
     }
     // Where is the story? A Google Drive payload says so; everything else is an ADO service hook.
     const parsed = isGdriveHook(req.body) ? await parseGdriveHook(req.body, deps.gdrive) : parseServiceHook(req.body)

@@ -16,10 +16,10 @@ import {
 } from '../project/triggers.js'
 import { slugify } from '../router/registry.js'
 import { CREATE_REPO_TAG, NO_REPO_TAG } from '../router/index.js'
-import { isGdriveId, type DocRef, type GdriveTracker } from '../gdrive/tracker.js'
+import { isGdriveId, isGdriveProjectId, type DocRef, type GdriveTracker } from '../gdrive/tracker.js'
 import type { DemoTarget } from '../demo/purge.js'
 import { playbooksFor, type Playbook } from '../playbooks.js'
-import { noAccess, NO_PROJECT_ACCESS, normEmail, type ConnectorStore, type Role, type User } from './store.js'
+import { noAccess, NO_PROJECT_ACCESS, normEmail, type ConnectorStore, type Creation, type Role, type User } from './store.js'
 import { brand } from '../brand.js'
 
 // The Claude connector's tools as plain functions: every call re-checks the caller
@@ -45,6 +45,15 @@ export interface ConnectorDeps {
   // Complete removal of demo projects (src/demo/purge.ts).
   // Promote what is on staging (or a given commit) to production (src/deploy).
   promote?: (adoProjectId: string, o: { sha?: string; by: string }) => Promise<{ ok: boolean; message: string }>
+  // Queues a story now, as its webhook would (create_project's first story starts even if
+  // Azure DevOps webhooks fail).
+  kickoff?: (projectId: string, storyId: number) => Promise<void>
+  // Azure DevOps webhook checks (src/ado/hookcheck.ts).
+  webhooks?: {
+    list(projectId: string): Promise<{ eventType: string; url: string }[]>
+    test(projectId: string, url: string, headers: string): Promise<{ ok: boolean; lines: string[] }>
+  }
+  sleep?: (ms: number) => Promise<void> // retry waits (tests pass a no-op)
   demo?: {
     running(adoProjectId: string): number[]
     describe(t: DemoTarget): Promise<string[]>
@@ -193,8 +202,13 @@ export class ConnectorTools {
     const name = a.name.trim()
     if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{1,59}$/.test(name)) throw new ToolError('Project names are 2-60 letters, digits, spaces, dots, dashes or underscores.')
     const slug = slugify(name)
+    // A create_project by this user that stopped part way is finished, not refused.
+    const earlier = this.d.store.creation(name)
+    const resuming = earlier && earlier.email === u.email ? earlier : undefined
     const existing = (await this.d.ado.listProjects()).find((p) => p.name.toLowerCase() === name.toLowerCase() || slugify(p.name) === slug)
-    if (existing) throw new ToolError(`A project named "${existing.name}" already exists.`)
+    if (existing && !(resuming && (!resuming.projectId || resuming.projectId === existing.id))) {
+      throw new ToolError(`A project named "${existing.name}" already exists.`)
+    }
 
     // createRepo: false = no GitHub repo for now; the app lives in local git on the agents
     // box until a create_repo story connects it (src/story/createRepo.ts).
@@ -240,22 +254,56 @@ export class ConnectorTools {
         )
       }
     }
-    const repoUrl = withRepo ? await this.d.createRepo(slug, `${name}, built by ${brand.product}`) : null
+    // Each step is recorded as it completes, so a failure part way can be finished later.
+    const c: Creation = resuming ?? { email: u.email, at: Date.now() }
+    const save = () => this.d.store.saveCreation(name, c)
+    save()
+    const stopped = (e: unknown, project?: TrackerProject): ToolError => {
+      const made = [
+        c.repoUrl ? `GitHub repo ${c.repoUrl}` : '',
+        project ? `${drive ? 'Google Drive folder' : 'project'} "${project.name}"` : '',
+        c.storyId ? `story #${c.storyId}` : '',
+      ].filter(Boolean)
+      return new ToolError(
+        `Creating ${name} stopped part way: ${(e as Error).message.slice(0, 300)}. ` +
+          (made.length ? `Made so far: ${made.join('; ')}. ` : 'Nothing was made. ') +
+          'Call create_project again with the same name to finish it: it picks up where it stopped.',
+      )
+    }
+
+    let repoUrl: string | null
+    if (c.repoUrl !== undefined) repoUrl = c.repoUrl
+    else {
+      try {
+        repoUrl = withRepo ? await this.d.createRepo(slug, `${name}, built by ${brand.product}`) : null
+      } catch (e) {
+        throw stopped(e)
+      }
+      c.repoUrl = repoUrl
+      save()
+    }
     const projDesc = `${a.demo ? '[DEMO] ' : ''}${a.description}`.slice(0, 500)
-    const project = drive ? await this.d.gdrive!.createProject(name, projDesc) : await this.d.ado.createProject(name, projDesc)
-    // Azure DevOps webhooks must work. Jira (admin rights) and GitHub webhooks are a speed-up:
-    // without them the reconcile poll still picks up every story.
+    let project: TrackerProject
+    try {
+      project = existing ?? (drive ? await this.d.gdrive!.createProject(name, projDesc) : await this.d.ado.createProject(name, projDesc))
+    } catch (e) {
+      throw stopped(e)
+    }
+    c.projectId = project.id
+    save()
+    // Webhooks make the agents react at once. Without them the first story is still queued
+    // directly (kickoff) and later stories are found by the reconcile poll, so a webhook
+    // failure is reported, not fatal (unless nothing can queue the first story).
     const native = project.id.startsWith('jira:') ? 'Jira' : project.id.startsWith('gh:') ? 'GitHub Issues' : null
     let hookNote = ''
+    let hookError: string | null = null
     if (!drive) {
-      const header = `X-Webhook-Secret:${this.d.cfg.webhookSecret}`
       try {
-        for (const ev of ['created', 'updated'] as const) {
-          await this.d.ado.registerWebhook(project.id, ev, `${this.d.cfg.publicBaseUrl}/webhook`, header)
-        }
+        await this.ensureWebhooks(project.id, !native)
       } catch (e) {
-        if (!native) throw e
-        hookNote = ` (no webhook: ${(e as Error).message.slice(0, 160)}; the agents poll for stories instead)`
+        if (!native && !this.d.kickoff) throw stopped(e, project)
+        hookError = (e as Error).message.slice(0, 200)
+        hookNote = ` (no webhook: ${hookError}; the agents poll for stories instead)`
       }
     }
     this.d.store.grant(u.email, project.id, u.email)
@@ -280,17 +328,53 @@ export class ConnectorTools {
       `<p><b>Project owner:</b> ${escapeHtml(owner)}</p>`,
       `<p><i>Requested by ${escapeHtml(u.email)} via Claude.</i></p>`,
     ].join('')
-    const story = await this.createStoryIn(project.name, `Initialize ${name}`, desc, undefined, [...(withRepo ? [] : [NO_REPO_TAG]), ...(a.demo ? [DEMO_TAG] : [])])
-    this.d.store.audit(u.email, 'create_project', project.name, `created; owner ${owner}; story #${story}`)
+    let story = c.storyId
+    if (!story) {
+      try {
+        story = await this.createStoryIn(project.name, `Initialize ${name}`, desc, undefined, [...(withRepo ? [] : [NO_REPO_TAG]), ...(a.demo ? [DEMO_TAG] : [])])
+      } catch (e) {
+        throw stopped(e, project)
+      }
+      c.storyId = story
+      save()
+    }
+    // Queue the first story now rather than wait for its webhook.
+    let kickNote = ''
+    if (this.d.kickoff) {
+      await this.d.kickoff(project.id, story).catch((e: Error) => {
+        kickNote = `- Could not queue story #${story} directly (${e.message.slice(0, 160)}); it starts when its webhook or the poll picks it up.`
+      })
+    }
+    // Prove the webhooks work: Azure DevOps' own Test, sent to the engine and received by it.
+    const hookLines: string[] = []
+    if (!drive && !native) {
+      const url = `${this.d.cfg.publicBaseUrl}/webhook`
+      const check = hookError
+        ? { ok: false, lines: [`Registering the webhooks failed: ${hookError}`] }
+        : this.d.webhooks
+          ? await this.d.webhooks
+              .test(project.id, url, this.webhookHeader())
+              .catch((e: Error) => ({ ok: false, lines: [`The webhook test could not run: ${e.message.slice(0, 200)}`] }))
+          : null
+      if (check?.ok) hookLines.push('- Webhooks checked: Azure DevOps sent a test event and the agents received it')
+      else if (check) {
+        hookLines.push('- Webhook check FAILED:', ...check.lines.map((l) => `  ${l}`))
+        hookLines.push('  The agents still start on this first story, and find later stories by polling (within a minute). Call test_webhooks to check again or repair them.')
+      }
+    }
+    this.d.store.endCreation(name)
+    this.d.store.audit(u.email, 'create_project', project.name, `${resuming ? 'finished' : 'created'}; owner ${owner}; story #${story}`)
     return [
-      `Created ${name}:`,
+      resuming ? `Finished creating ${name} (it had stopped part way):` : `Created ${name}:`,
       drive
         ? `- Google Drive folder "${project.name}"; each story is a Google Doc in it`
         : native
           ? `- ${native} project "${project.name}"${hookNote || ` with webhooks to ${brand.product}`}`
-          : `- Azure DevOps project "${project.name}" with webhooks to ${brand.product}`,
+          : `- Azure DevOps project "${project.name}"${hookLines.length ? '' : ` with webhooks to ${brand.product}`}`,
+      ...hookLines,
       repoUrl ? `- Private GitHub repo ${repoUrl}` : '- No GitHub repo (local git only on the agents box; ask for create_repo when you want one)',
-      `- Story #${story} "Initialize ${name}" (Active, tagged autobuild${a.demo ? ' and demo' : ''})`,
+      `- Story #${story} "Initialize ${name}" (Active, tagged autobuild${a.demo ? ' and demo' : ''})${this.d.kickoff && !kickNote ? ', queued for the agents' : ''}`,
+      kickNote,
       a.demo ? '- Flagged as a DEMO: "delete the demo project" removes it completely' : '',
       triggers ? `- Triggers once it is set up: ${describeTriggers(triggers)}` : '',
       `- Project owner: ${owner}${newClient ? ' (registered now as a client)' : ''}`,
@@ -782,6 +866,62 @@ export class ConnectorTools {
       }
     } else lines.push('No stories worked on yet.')
     return lines.join('\n')
+  }
+
+  // Checks a project's Azure DevOps webhooks end to end, re-adding any that are missing.
+  async testWebhooks(email: string, query: string): Promise<string> {
+    const { caller, pick } = await this.managedProject(email, query, 'check its webhooks')
+    if (pick.kind === 'question') return pick.text
+    const id = pick.project.id
+    if (isGdriveProjectId(id) || id.startsWith('jira:') || id.startsWith('gh:')) {
+      return `${pick.project.name} is not an Azure DevOps project; only Azure DevOps webhooks can be tested here.`
+    }
+    if (!this.d.webhooks) throw new ToolError('Webhook checks are not available on this server.')
+    const out: string[] = [`Webhooks for ${pick.project.name}:`]
+    try {
+      const added = await this.ensureWebhooks(id, true)
+      if (added.length) out.push(`Re-added missing webhooks: ${added.join(', ')}.`)
+    } catch (e) {
+      out.push(`Could not add the missing webhooks: ${(e as Error).message.slice(0, 200)}`)
+    }
+    const r = await this.d.webhooks.test(id, `${this.d.cfg.publicBaseUrl}/webhook`, this.webhookHeader())
+    out.push(...r.lines)
+    this.d.store.audit(caller.email, 'test_webhooks', pick.project.name, r.ok ? 'ok' : 'failed')
+    return out.join('\n')
+  }
+
+  private webhookHeader(): string {
+    return `X-Webhook-Secret:${this.d.cfg.webhookSecret}`
+  }
+
+  // Registers the work item webhooks a project lacks (both when they cannot be listed),
+  // retrying Azure DevOps' passing errors. Returns the events it added.
+  private async ensureWebhooks(projectId: string, canList: boolean): Promise<string[]> {
+    const url = `${this.d.cfg.publicBaseUrl}/webhook`
+    const have = canList && this.d.webhooks ? await this.retry(() => this.d.webhooks!.list(projectId)).catch(() => []) : []
+    const added: string[] = []
+    for (const ev of ['created', 'updated'] as const) {
+      if (have.some((h) => h.eventType === `workitem.${ev}` && h.url === url)) continue
+      await this.retry(() => this.d.ado.registerWebhook(projectId, ev, url, this.webhookHeader()))
+      added.push(`workitem.${ev}`)
+    }
+    return added
+  }
+
+  // Retries what fails with a server error (5xx, 429) or no answer: 3 more tries over ~17s.
+  private async retry<T>(fn: () => Promise<T>): Promise<T> {
+    const waits = [2000, 5000, 10000]
+    const sleep = this.d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
+    for (let i = 0; ; i++) {
+      try {
+        return await fn()
+      } catch (e) {
+        const status = (e as { status?: unknown }).status
+        const passing = typeof status !== 'number' || status >= 500 || status === 429
+        if (!passing || i >= waits.length) throw e
+        await sleep(waits[i]!)
+      }
+    }
   }
 
   // Staging -> production: the owner, admins and the project's owner.

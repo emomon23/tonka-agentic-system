@@ -112,6 +112,16 @@ export interface ProjectMeta {
   createdRepoUrl: string | null
 }
 
+export interface Creation {
+  email: string
+  at: number
+  repoUrl?: string | null // set once the repo step ran (null = no repo wanted)
+  projectId?: string
+  storyId?: number
+}
+const CREATION_TTL_MS = 7 * 24 * 3_600_000
+const creationKey = (name: string) => `creating:${name.trim().toLowerCase()}`
+
 export class ConnectorStore {
   constructor(private readonly db: DatabaseSync) {
     db.exec(SCHEMA)
@@ -340,6 +350,25 @@ export class ConnectorStore {
   }
   endSession(token: string): void {
     this.db.prepare('DELETE FROM portal_sessions WHERE token_hash = ?').run(hash(token))
+  }
+
+  // A create_project in progress, by lower-case name: what it has made so far, so a call
+  // that failed half way (an Azure DevOps error) can be finished by calling it again.
+  creation(name: string, now = Date.now()): Creation | undefined {
+    const row = this.db.prepare('SELECT value FROM kv WHERE key = ?').get(creationKey(name)) as { value: string } | undefined
+    if (!row) return undefined
+    const c = JSON.parse(row.value) as Creation
+    return now - c.at < CREATION_TTL_MS ? c : undefined
+  }
+
+  saveCreation(name: string, c: Creation): void {
+    this.db
+      .prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(creationKey(name), JSON.stringify(c))
+  }
+
+  endCreation(name: string): void {
+    this.db.prepare('DELETE FROM kv WHERE key = ?').run(creationKey(name))
   }
 
   audit(email: string | null, tool: string, project: string | null, result: string, now = Date.now()): void {

@@ -56,6 +56,11 @@ export interface AdoClient {
   createProject(name: string, description: string, processName?: string): Promise<AdoProject>
   deleteProject(id: string): Promise<void>
   createWorkItemHook(projectId: string, eventType: 'workitem.created' | 'workitem.updated', url: string, headers: string): Promise<void>
+  // Webhook checks (src/ado/hookcheck.ts): the project's service hooks, and ADO's own "Test"
+  // (it posts a sample event to the URL and records what the URL answered).
+  listWorkItemHooks?(projectId: string): Promise<{ id: string; eventType: string; url: string; status: string }[]>
+  sendHookTest?(eventType: 'workitem.created' | 'workitem.updated', url: string, headers: string): Promise<{ id: number; subscriptionId: string }>
+  hookNotification?(subscriptionId: string, id: number): Promise<{ status: string; result: string; response: string }>
   getWorkItems(ids: number[], fields: string[]): Promise<WorkItem[]>
   // Adds a link from `id` to `targetId` (e.g. LINK.predecessor).
   addLink(id: number, rel: string, targetId: number): Promise<void>
@@ -224,6 +229,38 @@ export function createAdoClient(opts: { org: string; pat: string; fetchImpl?: Fe
           consumerInputs: { url, httpHeaders: headers, resourceDetailsToSend: 'all', messagesToSend: 'none', detailedMessagesToSend: 'none' },
         },
       })
+    },
+
+    async listWorkItemHooks(projectId) {
+      const data = await call<{ value: { id: string; eventType: string; status: string; publisherInputs?: { projectId?: string }; consumerInputs?: { url?: string } }[] }>(
+        `${root}/_apis/hooks/subscriptions?publisherId=tfs&consumerId=webHooks&${API}`,
+      )
+      return data.value
+        .filter((s) => s.publisherInputs?.projectId === projectId)
+        .map((s) => ({ id: s.id, eventType: s.eventType, url: s.consumerInputs?.url ?? '', status: s.status }))
+    },
+
+    async sendHookTest(eventType, url, headers) {
+      const n = await call<{ id: number; subscriptionId: string }>(`${root}/_apis/hooks/testnotifications?${API}`, {
+        method: 'POST',
+        body: {
+          details: {
+            publisherId: 'tfs',
+            eventType,
+            consumerId: 'webHooks',
+            consumerActionId: 'httpRequest',
+            consumerInputs: { url, httpHeaders: headers, resourceDetailsToSend: 'all', messagesToSend: 'none', detailedMessagesToSend: 'none' },
+          },
+        },
+      })
+      return { id: n.id, subscriptionId: n.subscriptionId }
+    },
+
+    async hookNotification(subscriptionId, id) {
+      const n = await call<{ status?: string; result?: string; details?: { response?: string } }>(
+        `${root}/_apis/hooks/subscriptions/${subscriptionId}/notifications/${id}?${API}`,
+      )
+      return { status: n.status ?? '', result: n.result ?? '', response: n.details?.response ?? '' }
     },
 
     async getWorkItems(ids, fields) {

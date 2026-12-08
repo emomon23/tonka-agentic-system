@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createAdoClient } from './ado/client.js'
+import { checkAdoWebhooks, type HookClient } from './ado/hookcheck.js'
 import { runAgent } from './agents/run.js'
 import { runBootstrap } from './bootstrap/index.js'
 import { createGit } from './bootstrap/git.js'
@@ -232,6 +233,22 @@ async function main() {
     ado,
     gdrive,
     postGdriveHook,
+    // create_project's first story: queued now, as its webhook would be.
+    kickoff: async (projectId, storyId) => {
+      const [r] = await ado.getRevs([storyId])
+      if (!r) throw new Error(`story #${storyId} not found`)
+      if (enqueue(db, { eventType: 'workitem.created', workItemId: storyId, rev: r.rev, projectIdHint: projectId }) !== null) kickWorker()
+    },
+    webhooks: {
+      list: (projectId) => adoClient.listWorkItemHooks!(projectId),
+      test: (projectId, url, headers) =>
+        checkAdoWebhooks({
+          client: adoClient as HookClient,
+          projectId,
+          url,
+          headers,
+        }),
+    },
     unregister: (id) => registry.remove(id),
     createRepo: (name, description) => codeHost.createRepo(name, description),
     repoUrlFor: (name) => codeHost.urlFor(name),
