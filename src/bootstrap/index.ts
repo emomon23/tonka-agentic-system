@@ -6,6 +6,8 @@ import { join } from 'node:path'
 import type { Logger } from 'pino'
 import { changeTags, hasTag, type Story, type Tracker } from '../tracker/types.js'
 import { describeStory } from '../story/untrusted.js'
+import { readInside, writeInside } from '../util/safefs.js'
+import { shareWithAgents, unshareWithAgents } from '../agents/isolation.js'
 import { escapeHtml } from '../util/html.js'
 import type { AgentRunner, AgentRunResult } from '../agents/run.js'
 import { agentEnv } from '../agents/run.js'
@@ -129,7 +131,17 @@ export interface BootstrapRequest {
 
 // Returns a one-line outcome for the event log. Throws only on unexpected errors after
 // recording them (the caller marks the event done either way; retries need a human edit).
+// The bootstrap's agents work in the project folder itself (not a worktree): they get write
+// access to it only for the bootstrap, and lose it afterwards whatever happened.
 export async function runBootstrap(req: BootstrapRequest, deps: BootstrapDeps): Promise<string> {
+  try {
+    return await bootstrapProject(req, deps)
+  } finally {
+    await unshareWithAgents(req.project.folder).catch(() => undefined)
+  }
+}
+
+async function bootstrapProject(req: BootstrapRequest, deps: BootstrapDeps): Promise<string> {
   const { ado, registry, log } = deps
   const wi = req.workItemId === null ? null : await ado.getStory(req.workItemId)
   if (req.workItemId !== null && !wi) return `story #${req.workItemId} no longer exists`
@@ -142,6 +154,7 @@ export async function runBootstrap(req: BootstrapRequest, deps: BootstrapDeps): 
   }
 
   if (hasTag(tags, TAGS.stop)) return 'agent:stop is set; not bootstrapping'
+  if (hasTag(tags, TAGS.needsApproval)) return 'waiting for approval (agent:needs-approval); not bootstrapping'
   if (hasTag(tags, TAGS.blocked)) return 'agent:blocked is set; remove the tag to retry the bootstrap'
   if (req.project.status === 'active' && (!wi || hasTag(tags, TAGS.shipped))) return 'already set up'
 
@@ -378,8 +391,7 @@ export async function runBootstrap(req: BootstrapRequest, deps: BootstrapDeps): 
     }
     if (mode === 'scaffold' && wi && !isDone('finish')) {
       const summary = summaryText(req.project, wi, mode, state, Date.now() - started)
-      await mkdir(join(dir, 'docs', 'history'), { recursive: true })
-      await writeFile(join(dir, 'docs', 'history', `story-${wi.id}.md`), summary.markdown)
+      await writeInside(dir, `docs/history/story-${wi.id}.md`, summary.markdown)
       const sha = await deps.git.commitAll(dir, `POST AGENT SUMMARY for story #${wi.id}`)
       if (sha) {
         state.commits.push(sha)
@@ -517,7 +529,7 @@ You may only write inside .agents/ and docs/history/.`
 async function readConfig(dir: string): Promise<ProjectConfig | null> {
   const file = join(dir, PROJECT_CONFIG_PATH)
   if (!existsSync(file)) return null
-  return parseProjectConfig(await readFile(file, 'utf8'), file)
+  return parseProjectConfig(await readInside(dir, PROJECT_CONFIG_PATH), file)
 }
 
 async function defaultBranchOf(dir: string): Promise<string> {
@@ -543,7 +555,8 @@ async function verify(mode: 'scaffold' | 'onboard', dir: string, extraEnv: Recor
     const outside = changed.filter((f) => !f.startsWith('.agents/') && !f.startsWith('docs/history/'))
     return outside.length ? `onboarding may only change .agents/ and docs/history/; also changed: ${outside.join(', ')}` : null
   }
-  const runCommand = deps.runCommand ?? ((command, o) => sh(command, o))
+  const runCommand = deps.runCommand ?? ((command, o) => sh(command, { ...o, asAgent: true }))
+  await shareWithAgents(dir)
   const env = agentEnv('', extraEnv)
   delete (env as Record<string, string | undefined>).ANTHROPIC_API_KEY
   for (const step of ['install', 'build', 'test'] as const) {

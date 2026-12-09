@@ -12,7 +12,7 @@ import type { StoryQuery, Tracker } from './tracker/types.js'
 //
 // Registered projects only: polling the whole org would bypass the webhook opt-in.
 
-const TERMINAL = [TAGS.shipped, TAGS.blocked, TAGS.needsInfo, TAGS.stop, TAGS.split]
+const TERMINAL = [TAGS.shipped, TAGS.blocked, TAGS.needsInfo, TAGS.stop, TAGS.needsApproval, TAGS.split]
 
 // A project whose triggers act on New stories too (architect on save / on assignment, or
 // dev & QA waiting for Active) is polled for New and Active stories; decide() filters.

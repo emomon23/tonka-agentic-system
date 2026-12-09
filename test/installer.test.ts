@@ -128,7 +128,12 @@ describe('installer', () => {
     const y = releaseCompose()
     expect(y).toContain('ghcr.io/emomon23/tonka-agentic-system}:${ENGINE_VERSION')
     expect(y).not.toMatch(/^\s+build:/m)
-    for (const v of ['ENGINE_VERSION', 'PG_ADMIN_PASSWORD', 'PROJECTS_HOST_DIR']) expect(y).toContain(`\${${v}:?`)
+    for (const v of ['ENGINE_VERSION', 'PG_ADMIN_PASSWORD']) expect(y).toContain(`\${${v}:?`)
+    // Engine data and project clones live in Docker volumes (permissions enforced even on
+    // Docker Desktop), never in host folders the agents' user could read.
+    expect(y).not.toContain('PROJECTS_HOST_DIR')
+    for (const v of ['agents-data:/app/data', 'projects:/work/projects', 'name: tonka-projects', 'PROJECTS_VOLUME: tonka-projects']) expect(y).toContain(v)
+    expect(y).not.toMatch(/- \.\/data/)
   })
 })
 

@@ -122,8 +122,8 @@ export async function route(workItemId: number, deps: RouterDeps): Promise<Route
     if (!hasTag(facts.tags, deps.autobuildTag)) {
       return { kind: 'ignore', reason: `unregistered project; story has no "${deps.autobuildTag}" tag`, workItemId, adoProjectId: adoProject.id }
     }
-    if (hasTag(facts.tags, TAGS.stop)) {
-      return { kind: 'ignore', reason: 'unregistered project; story has agent:stop', workItemId, adoProjectId: adoProject.id }
+    if (hasTag(facts.tags, TAGS.stop) || hasTag(facts.tags, TAGS.needsApproval)) {
+      return { kind: 'ignore', reason: 'unregistered project; story has agent:stop or agent:needs-approval', workItemId, adoProjectId: adoProject.id }
     }
     const local = hasTag(facts.tags, NO_REPO_TAG)
     const repoUrl = local ? null : extractRepoUrl(wi, deps.repoHostOwns)
@@ -160,6 +160,7 @@ export async function route(workItemId: number, deps: RouterDeps): Promise<Route
       return { kind: 'wait', reason: `project is ${project.status}; story #${project.bootstrap_story_id} must finish first`, workItemId, project }
     }
     if (hasTag(facts.tags, TAGS.stop)) return { kind: 'ignore', reason: 'bootstrap story has agent:stop', workItemId, adoProjectId: project.ado_project_id }
+    if (hasTag(facts.tags, TAGS.needsApproval)) return { kind: 'ignore', reason: 'bootstrap story is waiting for approval', workItemId, adoProjectId: project.ado_project_id }
     const local = project.repo_mode === 'local'
     const repoUrl = local ? null : (project.repo_url ?? extractRepoUrl(wi, deps.repoHostOwns))
     return {

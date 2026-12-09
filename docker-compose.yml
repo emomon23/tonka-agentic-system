@@ -56,11 +56,15 @@ services:
       HOST_RUNNER_URL: http://host-runner:4000
       PORT: "3000"
     volumes:
-      - ./data:/app/data
-      - ./logs:/app/logs
-      - ./runs:/app/runs
-      - ${PROJECTS_HOST_DIR:?set PROJECTS_HOST_DIR in .env}:/work/projects
-      - npm-cache:/home/node/.npm
+      # Docker volumes, not host folders: their file permissions are enforced everywhere
+      # (Docker Desktop's host-folder mounts let any user in the container read and write
+      # anything), and the agents' user must not read the engine's data or write its files.
+      - agents-data:/app/data
+      - agents-logs:/app/logs
+      - agents-runs:/app/runs
+      - projects:/work/projects
+      # npm's cache for the agents' installs (they run as the agent user).
+      - agent-npm-cache:/home/agent/.npm
     ports:
       - "127.0.0.1:3000:3000"   # local curl only; the internet reaches it through cloudflared
     restart: unless-stopped
@@ -75,15 +79,18 @@ services:
       HOST_RUNNER_TOKEN: ${HOST_RUNNER_TOKEN:-}
       APPS_DOMAIN: ${APPS_DOMAIN:?set APPS_DOMAIN in .env}
       PROJECTS_DIR: /work/projects
-      SECRETS_DIR: /secrets
+      SECRETS_DIR: /engine-data/secrets
       ROUTES_DIR: /routes
       # Toolchain containers (/exec): bind mounts need the host path; tests reach Postgres.
-      PROJECTS_HOST_DIR: ${PROJECTS_HOST_DIR:?set PROJECTS_HOST_DIR in .env}
+      # Toolchain containers mount their story's folder from this volume.
+      PROJECTS_VOLUME: tonka-projects
       EXEC_NETWORK: tonkasource-db
+      # Toolchain containers run agent-written commands: as the agent user, like the agents.
+      EXEC_USER: "1001:1001"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ${PROJECTS_HOST_DIR:?set PROJECTS_HOST_DIR in .env}:/work/projects:ro
-      - ./data/secrets:/secrets:ro
+      - projects:/work/projects:ro
+      - agents-data:/engine-data:ro
       - ./routes:/routes
     restart: unless-stopped
     networks:
@@ -121,7 +128,17 @@ services:
       - default
 
 volumes:
-  npm-cache:
+  # Fixed names: host-runner refers to the projects volume by name, and backups and the
+  # rollback script use the data volume.
+  agents-data:
+    name: tonka-agents-data
+  agents-logs:
+    name: tonka-agents-logs
+  agents-runs:
+    name: tonka-agents-runs
+  projects:
+    name: tonka-projects
+  agent-npm-cache:
   team-db:
 
 networks:

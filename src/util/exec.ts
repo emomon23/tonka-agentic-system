@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { asAgent } from '../agents/isolation.js'
 
 export interface ExecResult {
   code: number
@@ -22,6 +23,9 @@ export interface ExecOptions {
   input?: string
   // Strings to mask in error messages and logs (tokens passed on the command line).
   secrets?: string[]
+  // Run as the agent user (src/agents/isolation.ts): for commands agents wrote or chose,
+  // such as a project's build and test commands.
+  asAgent?: boolean
 }
 
 const MAX_CAPTURE = 2_000_000
@@ -36,7 +40,8 @@ export function mask(text: string, secrets: string[] = []): string {
 // non-zero exit or a timeout, with secrets masked.
 export function run(cmd: string, args: string[], opts: ExecOptions = {}): Promise<ExecResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd: opts.cwd, env: opts.env ?? process.env, stdio: ['pipe', 'pipe', 'pipe'] })
+    const w = opts.asAgent ? asAgent(cmd, args) : { cmd, args }
+    const child = spawn(w.cmd, w.args, { cwd: opts.cwd, env: opts.env ?? process.env, stdio: ['pipe', 'pipe', 'pipe'] })
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', (d) => (stdout = (stdout + d).slice(-MAX_CAPTURE)))

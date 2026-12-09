@@ -9,6 +9,12 @@ COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
 RUN npm run build && npm prune --omit=dev --ignore-scripts
 
+# ---- run-as-agent: the setuid helper that drops agents to their own user -------
+FROM debian:bookworm-slim AS runas
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && rm -rf /var/lib/apt/lists/*
+COPY docker/run-as-agent.c /src/run-as-agent.c
+RUN gcc -O2 -Wall -Werror -static -o /run-as-agent /src/run-as-agent.c
+
 # ---- runtime: the service, and the sandbox the agents' shell commands run in ---
 FROM node:24-bookworm-slim
 ENV NODE_ENV=production
@@ -51,9 +57,19 @@ COPY templates ./templates
 COPY playbooks ./playbooks
 COPY site ./site
 
-# The image's built-in "node" user (uid 1000) matches the host user that owns the
-# mounted folders, so files the agents write stay editable on the host. Not root.
-RUN mkdir -p /app/data /app/logs /app/runs /work/projects /home/node/.npm && chown -R node:node /app/data /app/logs /app/runs /work /home/node/.npm
+# The image's built-in "node" user (uid 1000) runs the engine and matches the host user
+# that owns the mounted folders. Agents run as "agent" (uid 1001) through run-as-agent:
+# they share group "agentwork" (1001) with the engine for the worktrees they work in, and
+# cannot read the engine's environment or data. Not root.
+RUN groupadd --gid 1001 agentwork \
+ && useradd --uid 1001 --gid 1001 --create-home --home-dir /home/agent --shell /bin/bash agent \
+ && usermod -aG agentwork node \
+ && mkdir -p /app/data /app/logs /app/runs /work/projects /home/node/.npm /home/agent/.npm \
+ && chown -R node:node /app/data /app/logs /app/runs /work /home/node/.npm \
+ && printf '[safe]\n\tdirectory = *\n' > /home/agent/.gitconfig \
+ && chown -R agent:agentwork /home/agent && chmod 700 /home/agent \
+ && chmod 700 /app/data /home/node && chmod 750 /app/logs
+COPY --from=runas --chown=root:node --chmod=4750 /run-as-agent /usr/local/bin/run-as-agent
 USER node
 ENV DATA_DIR=/app/data LOGS_DIR=/app/logs RUNS_DIR=/app/runs PROJECTS_DIR=/work/projects PORT=3000
 EXPOSE 3000

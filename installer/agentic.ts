@@ -289,7 +289,6 @@ async function setup(flags: Record<string, string>, bools: Set<string>, dir: str
 
   const env = { ...(layout === 'install' ? installEnv(INSTALLER_VERSION, existing, IMAGE_DIGESTS) : {}), ...envFor(a, secrets, existing) }
   if (secrets.OWNER_PASSWORD) env.OWNER_PASSWORD_HASH = await hashPassword(secrets.OWNER_PASSWORD)
-  if (a.projectsDir) mkdirSync(a.projectsDir, { recursive: true })
   if (layout === 'install') prepareInstallFolder(dir)
   writeFileSync(yamlPath, yamlFor(a))
   writeFileSync(envPath, mergeEnv(envText, env), { mode: 0o600 })

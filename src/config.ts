@@ -89,6 +89,9 @@ const schema = z.object({
   STACKS_DIR: z.string().default('./stacks'),
   // Off: skip the stack and toolchain check before bootstrap and stories.
   TOOLCHAIN_CHECK: z.enum(['on', 'off']).default('on'),
+  // Agents as their own user (src/agents/isolation.ts). auto = when the image's helper works,
+  // required = refuse to start without it, off = agents run as the engine's user.
+  AGENT_ISOLATION: z.enum(['auto', 'required', 'off']).default('auto'),
   EXTRA_AGENTS_DIRS: z
     .string()
     .default('')

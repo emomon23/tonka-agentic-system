@@ -30,6 +30,8 @@ export class ToolError extends Error {}
 
 export interface ConnectorDeps {
   store: ConnectorStore
+  // Tells the owner something needs them (e.g. a client story waiting for approval).
+  notify?: (subject: string, text: string) => Promise<void>
   ado: Tracker
   createRepo: (name: string, description: string) => Promise<string> // returns the https URL
   repoUrlFor?: (name: string) => string // the URL a new repo would get (for summaries)
@@ -530,8 +532,13 @@ export class ConnectorTools {
     const t = this.triggersOf(pick.project.id)
     const how = newStoryFields(t)
     const demo = this.d.store.projectMeta(pick.project.id)?.demo ? [DEMO_TAG] : []
-    const id = await this.createStoryIn(pick.project.name, a.title.trim().slice(0, 250), desc, ac, demo, how)
-    this.d.store.audit(u.email, 'create_story', pick.project.name, `#${id}`)
+    const client = u.role === 'client'
+    const id = await this.createStoryIn(pick.project.name, a.title.trim().slice(0, 250), desc, ac, [...demo, ...(client ? [TAGS.needsApproval] : [])], how)
+    this.d.store.audit(u.email, 'create_story', pick.project.name, `#${id}${client ? ' (needs approval)' : ''}`)
+    if (client) {
+      await this.askApproval(u.email, pick.project.name, id, 'created')
+      return `Created story #${id} in ${pick.project.name}: "${a.title.trim()}". ${brand.operator} reviews stories from clients before the agents start; you'll see it move once it's approved.`
+    }
     const hint = nextStepHint(t)
     return `Created story #${id} in ${pick.project.name}: "${a.title.trim()}" (${how.state}${how.assign ? '' : ', unassigned'}, tagged autobuild). ${hint ?? 'The agents will pick it up.'}`
   }
@@ -793,9 +800,14 @@ export class ConnectorTools {
     const clear = [TAGS.stop, TAGS.blocked, TAGS.needsInfo].filter((t) => tags.some((x) => x.toLowerCase() === t))
     if (tags.some((x) => x.toLowerCase() === TAGS.shipped)) return `Story #${id} already shipped. Create a new story for more changes.`
     if (!clear.length) return `Story #${id} is not stopped or blocked; its status is: ${agentStatus(tags)}.`
-    await changeTags(this.d.ado, id, tags.some((x) => x.toLowerCase() === 'autobuild') ? [] : ['autobuild'], clear)
+    const hold = u.role === 'client' ? [TAGS.needsApproval] : []
+    await changeTags(this.d.ado, id, [...(tags.some((x) => x.toLowerCase() === 'autobuild') ? [] : ['autobuild']), ...hold], clear)
     await this.docSaved(id, 'updated')
-    this.d.store.audit(u.email, 'retry_story', r.project.name, `#${id} cleared ${clear.join(', ')}`)
+    this.d.store.audit(u.email, 'retry_story', r.project.name, `#${id} cleared ${clear.join(', ')}${hold.length ? ' (needs approval)' : ''}`)
+    if (hold.length) {
+      await this.askApproval(u.email, r.project.name, id, 'asked to rerun')
+      return `Story #${id} will run again once ${brand.operator} approves it.`
+    }
     const paused = this.d.controls.isPaused(r.project.id) || this.d.controls.isAllPaused()
     return `Story #${id} will be picked up again (removed ${clear.join(', ')}).${paused ? ' The agents are paused, so it waits until you resume them.' : ''} If it was waiting for answers, add them first with answer_story.`
   }
@@ -814,11 +826,14 @@ export class ConnectorTools {
       await this.d.ado.update(id, { description: desc + added })
     }
     const clear = [TAGS.stop, TAGS.blocked, TAGS.needsInfo].filter((t) => tags.some((x) => x.toLowerCase() === t))
-    const add = tags.some((x) => x.toLowerCase() === 'autobuild') ? [] : ['autobuild']
+    const hold = u.role === 'client' && (clear.length || text?.trim()) ? [TAGS.needsApproval] : []
+    const add = [...(tags.some((x) => x.toLowerCase() === 'autobuild') ? [] : ['autobuild']), ...hold]
     if (clear.length || add.length) await changeTags(this.d.ado, id, add, clear)
+    if (hold.length) await this.askApproval(u.email, r.project.name, id, text?.trim() ? 'updated' : 'asked to rerun')
     if (clear.length || text?.trim()) await this.docSaved(id, 'updated')
     this.d.store.audit(u.email, 'portal_retry', r.project.name, `#${id}${text?.trim() ? ' with update' : ''}${clear.length ? ` cleared ${clear.join(', ')}` : ''}`)
     const paused = this.d.controls.isPaused(r.project.id) || this.d.controls.isAllPaused()
+    if (hold.length) return `${text?.trim() ? `Added that to story #${id}. ` : ''}${brand.operator} reviews client changes before the agents ${clear.length ? 'run it again' : 'continue'}.`
     if (!clear.length) return text?.trim() ? `Added that to story #${id}.` : `Story #${id} is not stopped or blocked; nothing to rerun.`
     return `Story #${id} will run again${text?.trim() ? ' with your update' : ''}.${paused ? ' The agents are paused, so it waits until you resume them.' : ''}`
   }
@@ -836,12 +851,41 @@ export class ConnectorTools {
     const added = `<p><b>Added by ${escapeHtml(u.email)} via Claude (${new Date().toISOString().slice(0, 10)}):</b><br/>${escapeHtml(text.trim()).replace(/\n/g, '<br/>')}</p>`
     await this.d.ado.update(id, { description: desc + added })
     const clear = [TAGS.needsInfo, TAGS.blocked].filter((t) => tags.some((x) => x.toLowerCase() === t))
-    if (clear.length) await changeTags(this.d.ado, id, [], clear)
+    // Text from a client reaches the agents only after the owner or an admin approves it.
+    const hold = u.role === 'client' ? [TAGS.needsApproval] : []
+    if (clear.length || hold.length) await changeTags(this.d.ado, id, hold, clear)
     await this.docSaved(id, 'updated')
-    this.d.store.audit(u.email, 'answer_story', r.project.name, `#${id}${clear.length ? ` cleared ${clear.join(', ')}` : ''}`)
+    this.d.store.audit(u.email, 'answer_story', r.project.name, `#${id}${clear.length ? ` cleared ${clear.join(', ')}` : ''}${hold.length ? ' (needs approval)' : ''}`)
+    if (hold.length) {
+      await this.askApproval(u.email, r.project.name, id, 'added details to')
+      return `Added that to story #${id}. ${brand.operator} reviews client changes before the agents continue.`
+    }
     return clear.length
       ? `Added that to story #${id}; the agents will pick it up again.`
       : `Added that to story #${id}.${tags.some((x) => x.toLowerCase() === TAGS.stop) ? ' It is stopped; use retry_story to restart it.' : ''}`
+  }
+
+  // Lets the agents work on a story a client created or changed (removes agent:needs-approval).
+  // The owner, admins and the project's owner may; never a client.
+  async approveStory(email: string, query: string, id: number): Promise<string> {
+    const { caller, pick } = await this.managedProject(email, query, 'approve its stories')
+    if (pick.kind === 'question') return pick.text
+    if (caller.role === 'client') throw new ToolError(`Only ${brand.operator} staff can approve stories.`)
+    const wi = await this.d.ado.getStory(id)
+    if (!wi || (wi.project && wi.project !== pick.project.name && !pick.project.id.startsWith('gdrive:'))) return `Story #${id} is not in ${pick.project.name}.`
+    if (!wi.tags.some((x) => x.toLowerCase() === TAGS.needsApproval)) return `Story #${id} is not waiting for approval; its status is: ${agentStatus(wi.tags)}.`
+    await changeTags(this.d.ado, id, [], [TAGS.needsApproval])
+    await this.docSaved(id, 'updated')
+    this.d.store.audit(caller.email, 'approve_story', pick.project.name, `#${id}`)
+    const paused = this.d.controls.isPaused(pick.project.id) || this.d.controls.isAllPaused()
+    return `Approved story #${id} in ${pick.project.name}; the agents will pick it up.${paused ? ' The agents are paused, so it waits until you resume them.' : ''}`
+  }
+
+  private async askApproval(by: string, projectName: string, id: number, what: string): Promise<void> {
+    await this.d.notify?.(
+      `${projectName} #${id} needs your approval`,
+      `${by} (client) ${what} story #${id} in ${projectName}. The agents won't work on it until you approve it: read the story, then ask Claude to approve_story ${id} in ${projectName}.`,
+    ).catch(() => undefined)
   }
 
   async projectStatus(email: string, query: string): Promise<string> {
@@ -959,6 +1003,7 @@ export class ConnectorTools {
 export function agentStatus(tags: string[]): string {
   const has = (t: string) => tags.some((x) => x.toLowerCase() === t)
   if (has(TAGS.stop)) return 'stopped (agent:stop)'
+  if (has(TAGS.needsApproval)) return 'waiting for approval by ' + brand.operator
   if (has(TAGS.shipped)) return 'shipped'
   if (has(TAGS.blocked)) return 'blocked: see the latest comment on the story'
   if (has(TAGS.needsInfo)) return 'waiting for answers: see the latest comment'

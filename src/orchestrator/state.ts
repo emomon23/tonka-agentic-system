@@ -19,6 +19,9 @@ export const TAGS = {
   needsInfo: 'agent:needs-info',
   blocked: 'agent:blocked',
   stop: 'agent:stop',
+  // Written or changed by a client account: waits until the owner or an admin approves it
+  // (approve_story), because story text steers agents that have a shell.
+  needsApproval: 'agent:needs-approval',
   // The architect split this story into smaller stories; it is not built itself.
   split: 'agent:split',
 } as const
@@ -52,6 +55,7 @@ export function decide(wi: Story, trigger: Trigger, gates?: ProjectTriggers): De
 
   if (f.kind !== 'story') return none(`work item type is "${f.type}", not a story`)
   if (hasTag(f.tags, TAGS.stop)) return none('agent:stop (kill switch)')
+  if (hasTag(f.tags, TAGS.needsApproval)) return none('waiting for approval (agent:needs-approval)')
   if (!hasTag(f.tags, trigger.tag)) return none(`no "${trigger.tag}" tag`)
   const state = f.state.toLowerCase()
   const isActive = state === trigger.state.toLowerCase()

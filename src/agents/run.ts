@@ -2,10 +2,14 @@ import { appendFile, mkdir, readFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { rolePrompt } from './packs.js'
+import { AGENT_HOME, isolation, shareWithAgents, spawnAgentProcess } from './isolation.js'
+import { readInside } from '../util/safefs.js'
 import { query, type HookCallback, type Options, type SDKMessage } from '@anthropic-ai/claude-agent-sdk'
 
 // Runs one agent role as a real Claude Code agent (Claude Agent SDK) inside a project
 // folder. The container is the sandbox; on top of that:
+//  - the agent runs as its own user (src/agents/isolation.ts): no access to the engine's
+//    environment, data or other secrets
 //  - file writes (Write/Edit/MultiEdit/NotebookEdit) are limited to the role's paths
 //  - the agent's environment carries only what it needs (no ADO/GitHub/tunnel secrets)
 //  - spend is capped (maxBudgetUsd) and turns are capped
@@ -101,7 +105,7 @@ function toolchainNote(env: Record<string, string> = {}): string {
 export function agentEnv(apiKey: string, extra: Record<string, string> = {}): Record<string, string> {
   const base: Record<string, string> = {
     PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
-    HOME: process.env.HOME ?? '/home/node',
+    HOME: isolation().enabled ? AGENT_HOME : (process.env.HOME ?? '/home/node'),
     LANG: 'C.UTF-8',
     CI: '1',
     ANTHROPIC_API_KEY: apiKey,
@@ -148,9 +152,14 @@ Use "blocked" only if you cannot complete the task (missing information, impossi
 
 export const runAgent: AgentRunner = async (input) => {
   const role = rolePrompt(input.agentDirs, input.role)
-  const skills = await Promise.all(
-    [...role.skillFiles, ...(input.skillFiles ?? [])].filter((f) => existsSync(f)).map((f) => readFile(f, 'utf8')),
-  )
+  // Pack skills are the engine's own files; project skills live in the agent-writable
+  // folder, so they are read without following symlinks (an agent could link one to a
+  // secret and get it put into its own prompt).
+  const skills = await Promise.all([
+    ...role.skillFiles.filter((f) => existsSync(f)).map((f) => readFile(f, 'utf8')),
+    ...(input.skillFiles ?? []).filter((f) => existsSync(f)).map((f) => readInside(input.cwd, relative(input.cwd, f)).catch(() => '')),
+  ])
+  await shareWithAgents(input.cwd)
   const append = [role.prompt, ...skills.map((s) => `\n---\n${s}`)].join('\n')
 
   const abort = new AbortController()
@@ -168,6 +177,7 @@ export const runAgent: AgentRunner = async (input) => {
     maxBudgetUsd: input.budgetUsd,
     env: agentEnv(input.apiKey, input.extraEnv),
     abortController: abort,
+    ...(isolation().enabled ? { spawnClaudeCodeProcess: spawnAgentProcess } : {}),
     hooks: {
       PreToolUse: [{ matcher: 'Write|Edit|MultiEdit|NotebookEdit', hooks: [pathGuardHook(input.cwd, input.allowedPaths)] }],
     },

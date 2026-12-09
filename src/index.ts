@@ -1,4 +1,5 @@
 import { mkdirSync, readFileSync } from 'node:fs'
+import { chmod, lchown } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createAdoClient } from './ado/client.js'
 import { checkAdoWebhooks, type HookClient } from './ado/hookcheck.js'
@@ -59,12 +60,28 @@ import { startWorker } from './queue/worker.js'
 import { pruneDeleted, reconcileOnce } from './reconcile.js'
 import { Registry } from './router/registry.js'
 import { brand } from './brand.js'
+import { AGENT_GID, initIsolation, type Isolation } from './agents/isolation.js'
+
+// What agents must not read (the database, project secrets, logs) is private to the engine;
+// the toolchain containers' shared HOME is writable by the agent group.
+async function lockDownForAgents(cfg: { DATA_DIR: string; LOGS_DIR: string; SECRETS_DIR: string; PROJECTS_DIR: string }, iso: Isolation) {
+  if (!iso.enabled) return
+  for (const d of [cfg.DATA_DIR, cfg.SECRETS_DIR]) await chmod(d, 0o700).catch(() => undefined)
+  await chmod(cfg.LOGS_DIR, 0o750).catch(() => undefined)
+  const home = join(cfg.PROJECTS_DIR, '.toolchain-home')
+  mkdirSync(home, { recursive: true })
+  await lchown(home, -1, AGENT_GID).catch(() => undefined)
+  await chmod(home, 0o2775).catch(() => undefined)
+}
 
 async function main() {
   const cfg = loadConfig()
   setBrand({ product: cfg.PRODUCT_NAME, short: cfg.PRODUCT_SHORT_NAME, operator: cfg.OPERATOR_NAME })
   const log = createLogger(cfg.LOGS_DIR, cfg.LOG_LEVEL)
   for (const d of [cfg.DATA_DIR, cfg.RUNS_DIR, cfg.PROJECTS_DIR, cfg.SECRETS_DIR]) mkdirSync(d, { recursive: true })
+  const iso = initIsolation(cfg.AGENT_ISOLATION)
+  await lockDownForAgents(cfg, iso)
+  log.info({ agentIsolation: iso.enabled, detail: iso.reason }, iso.enabled ? 'agents run as their own user' : 'AGENT ISOLATION IS OFF: agents run as the engine user and can read its secrets')
 
   const db = openDb(join(cfg.DATA_DIR, 'agents.sqlite'))
   backfillTitles(db)
@@ -233,6 +250,7 @@ async function main() {
     ado,
     gdrive,
     postGdriveHook,
+    notify: (subject, text) => notify.notify(subject, text),
     // create_project's first story: queued now, as its webhook would be.
     kickoff: async (projectId, storyId) => {
       const [r] = await ado.getRevs([storyId])

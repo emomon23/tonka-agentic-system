@@ -7,6 +7,8 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { Logger } from 'pino'
 import { changeTags, hasTag, type Story, type Tracker } from '../tracker/types.js'
 import { describeStory } from './untrusted.js'
+import { readInside, writeInside } from '../util/safefs.js'
+import { shareWithAgents } from '../agents/isolation.js'
 import { escapeHtml } from '../util/html.js'
 import { agentEnv, pathAllowed, type AgentRunner, type AgentRunResult } from '../agents/run.js'
 import { stripHtml } from '../bootstrap/index.js'
@@ -190,7 +192,7 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
   if (!found) return `story #${req.workItemId} no longer exists`
   let wi: Story = found
   const tags = wi.tags
-  for (const t of [TAGS.stop, TAGS.blocked, TAGS.needsInfo, TAGS.shipped, TAGS.split]) {
+  for (const t of [TAGS.stop, TAGS.needsApproval, TAGS.blocked, TAGS.needsInfo, TAGS.shipped, TAGS.split]) {
     if (hasTag(tags, t)) return `story has ${t}; nothing to do`
   }
   const projectName = wi.project || req.project.name
@@ -361,7 +363,7 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
       state.contract = contractPath
       // The agents code in parallel from this contract alone, so it must be complete.
       const needTasks = [...state.tiers, ...(qaTier ? [qaTier.id] : [])]
-      let gaps = contractGaps(await readFile(join(wt, contractPath), 'utf8'), needTasks)
+      let gaps = contractGaps(await readInside(wt, contractPath), needTasks)
       if (gaps.length) {
         const f = await agent(
           'architect',
@@ -372,13 +374,13 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
           env,
         )
         if (f.status === 'blocked') throw new StoryBlocked(`the architect could not finish the contract: ${f.summary}`)
-        gaps = contractGaps(await readFile(join(wt, contractPath), 'utf8'), needTasks)
+        gaps = contractGaps(await readInside(wt, contractPath), needTasks)
         if (gaps.length) throw new StoryBlocked(`the contract ${contractPath} is still missing: ${gaps.join(', ')}`)
       }
       await commit('Contract')
       // One child Task per tier (+ QA), best effort.
       state.taskIds = {}
-      const contractText = await readFile(join(wt, contractPath), 'utf8')
+      const contractText = await readInside(wt, contractPath)
       const tasksText = contractSection(contractText, 'Tasks')
       for (const t of [...state.tiers, ...(qaTier ? [qaTier.id] : [])]) {
         const detail = contractSection(tasksText, t, 3)
@@ -553,8 +555,7 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
 
     // ---- ship: history, push, merge or PR ----------------------------------------------------
     if (!isDone('history')) {
-      await mkdir(join(wt, 'docs', 'history'), { recursive: true })
-      await writeFile(join(wt, 'docs', 'history', `story-${wi.id}.md`), historyMarkdown(wi, config, state))
+      await writeInside(wt, `docs/history/story-${wi.id}.md`, historyMarkdown(wi, config, state))
       await commit('POST AGENT SUMMARY')
       mark('history')
     }
@@ -789,7 +790,7 @@ export async function deployLocal(repoDir: string, base: string, sha: string, sl
 async function unresolved(wt: string, files: string[]): Promise<string[]> {
   const left: string[] = []
   for (const f of files) {
-    const text = await readFile(join(wt, f), 'utf8').catch(() => '')
+    const text = await readInside(wt, f).catch(() => '')
     if (/^(<{7}|>{7})( |$)/m.test(text)) left.push(f)
   }
   return left
@@ -1036,7 +1037,8 @@ async function afterShipped(id: number, projectName: string, deps: StoryDeps) {
 }
 
 async function verify(config: ProjectConfig, dir: string, extraEnv: Record<string, string>, deps: StoryDeps): Promise<string | null> {
-  const runCommand = deps.runCommand ?? ((command, o) => sh(command, o))
+  const runCommand = deps.runCommand ?? ((command, o) => sh(command, { ...o, asAgent: true }))
+  await shareWithAgents(dir)
   const env = agentEnv('', extraEnv)
   delete (env as Record<string, string | undefined>).ANTHROPIC_API_KEY
   for (const step of ['install', 'build', 'test'] as const) {

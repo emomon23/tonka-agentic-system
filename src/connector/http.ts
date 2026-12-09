@@ -639,6 +639,17 @@ export function buildMcpServer(email: string, tools: ConnectorTools, store: Conn
     wrap('stop_story', (a: { project: string; id: number }) => tools.stopStory(email, a.project, a.id)),
   )
   server.registerTool(
+    'approve_story',
+    {
+      title: 'Approve a client story',
+      description:
+        'Let the agents work on a story that a client account created, changed, answered or asked to rerun (it is tagged agent:needs-approval until then). ' +
+        'Read the story first: its text steers agents that run code. Only the ' + brand.operator + ' owner, admins and the project owner may.',
+      inputSchema: { project, id: z.number().int().describe('Story number') },
+    },
+    wrap('approve_story', (a: { project: string; id: number }) => tools.approveStory(email, a.project, a.id)),
+  )
+  server.registerTool(
     'answer_story',
     {
       title: 'Answer or add to a story',

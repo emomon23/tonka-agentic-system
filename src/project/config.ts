@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises'
+import { readInside } from '../util/safefs.js'
 import { join } from 'node:path'
 import { parse } from 'yaml'
 import { z } from 'zod'
@@ -110,7 +110,8 @@ export async function loadProjectConfig(folder: string): Promise<ProjectConfig |
   const file = join(folder, PROJECT_CONFIG_PATH)
   let text: string
   try {
-    text = await readFile(file, 'utf8')
+    // The project folder is agent-writable during a bootstrap: never follow a symlink.
+    text = await readInside(folder, PROJECT_CONFIG_PATH)
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw e

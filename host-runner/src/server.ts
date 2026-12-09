@@ -27,6 +27,9 @@ const DOMAIN = process.env.APPS_DOMAIN ?? 'localhost'
 // Toolchain containers: the projects folder as the host sees it (for bind mounts), the
 // network they join (database access for tests), and the uid the agents run as.
 const PROJECTS_HOST_DIR = process.env.PROJECTS_HOST_DIR ?? ''
+// The Docker volume PROJECTS_DIR is (preferred over PROJECTS_HOST_DIR, a host folder):
+// toolchain containers mount only their folder of it (volume-subpath).
+const PROJECTS_VOLUME = process.env.PROJECTS_VOLUME ?? ''
 const EXEC_NETWORK = process.env.EXEC_NETWORK ?? 'bridge'
 const EXEC_USER = process.env.EXEC_USER ?? '1000:1000'
 
@@ -172,9 +175,9 @@ async function realInside(root: string, p: string): Promise<boolean> {
 function issueTicket(body: Record<string, unknown>) {
   const root = typeof body.root === 'string' ? posix.normalize(body.root).replace(/\/+$/, '') : ''
   const images = Array.isArray(body.images) ? body.images.filter((i): i is string => typeof i === 'string' && IMAGE_RE.test(i)) : []
-  if (!root.startsWith('/') || root.includes('..') || !inside(PROJECTS_DIR, root) || root === posix.normalize(PROJECTS_DIR)) throw new ComposeError(`root must be a folder inside ${PROJECTS_DIR}`)
+  if (!root.startsWith('/') || root.includes('..') || !/^[A-Za-z0-9._/-]+$/.test(root) || !inside(PROJECTS_DIR, root) || root === posix.normalize(PROJECTS_DIR)) throw new ComposeError(`root must be a folder inside ${PROJECTS_DIR}`)
   if (!images.length) throw new ComposeError('images: at least one valid image name')
-  if (!PROJECTS_HOST_DIR) throw new ComposeError('PROJECTS_HOST_DIR is not set on host-runner')
+  if (!PROJECTS_VOLUME && !PROJECTS_HOST_DIR) throw new ComposeError('PROJECTS_VOLUME (or PROJECTS_HOST_DIR) is not set on host-runner')
   const ttl = Math.min(Math.max(Number(body.ttlSec) || 6 * 3600, 60), 24 * 3600)
   for (const [k, t] of tickets) if (t.expires < Date.now()) tickets.delete(k)
   const ticket = randomBytes(24).toString('hex')
@@ -206,11 +209,16 @@ async function execTool(req: IncomingMessage) {
   for (const [k, v] of Object.entries((b.env ?? {}) as Record<string, unknown>).slice(0, 200)) {
     if (/^[A-Z_][A-Z0-9_]*$/.test(k) && typeof v === 'string' && v.length < 10_000 && k !== 'PATH' && k !== 'HOME') env.push('-e', `${k}=${v}`)
   }
-  const hostRoot = posix.join(PROJECTS_HOST_DIR, posix.relative(posix.normalize(PROJECTS_DIR), t.root))
-  const hostHome = posix.join(PROJECTS_HOST_DIR, '.toolchain-home')
+  const rel = posix.relative(posix.normalize(PROJECTS_DIR), t.root)
+  const mounts = PROJECTS_VOLUME
+    ? [
+        '--mount', `type=volume,src=${PROJECTS_VOLUME},dst=${t.root},volume-subpath=${rel}`,
+        '--mount', `type=volume,src=${PROJECTS_VOLUME},dst=/toolchain-home,volume-subpath=.toolchain-home`,
+      ]
+    : ['-v', `${posix.join(PROJECTS_HOST_DIR, rel)}:${t.root}`, '-v', `${posix.join(PROJECTS_HOST_DIR, '.toolchain-home')}:/toolchain-home`]
   const args = [
     'run', '--rm', '--user', EXEC_USER, '--network', EXEC_NETWORK,
-    '-v', `${hostRoot}:${t.root}`, '-v', `${hostHome}:/toolchain-home`,
+    ...mounts,
     '-e', 'HOME=/toolchain-home', '-e', 'CI=1', ...env,
     '-w', cwd, '--entrypoint', argv[0]!, image, ...argv.slice(1),
   ]

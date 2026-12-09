@@ -21,7 +21,7 @@ export interface Answers {
   ownerEmail?: string
   publicUrl?: string // https://agents.example.com (standalone/server)
   appsDomain?: string // apps.example.com: <slug>.<appsDomain> for apps hosted here
-  projectsDir?: string // host folder for project clones
+  projectsDir?: string // unused since 0.6.3: project clones live in the tonka-projects Docker volume
   // tracker details
   adoOrg?: string
   jiraUrl?: string
@@ -94,7 +94,6 @@ export const QUESTIONS: Question[] = [
   { key: 'ownerEmail', flag: 'owner-email', text: "Owner's email (signs in to the dashboard and the Claude connector)", when: notWorker, required: true },
   { key: 'publicUrl', flag: 'public-url', text: 'Public URL of this server (https://agents.example.com); empty if nothing outside reaches it', when: notWorker },
   { key: 'appsDomain', flag: 'apps-domain', text: 'Domain for apps hosted here (each app at <slug>.<domain>)', when: notWorker },
-  { key: 'projectsDir', flag: 'projects-dir', text: 'Folder for project clones on this machine', required: true },
   { key: 'tunnel', flag: 'tunnel', text: 'How does the internet reach this server? cloudflared, ngrok, none (your own domain/proxy, or polling only)', choices: TUNNELS, when: notWorker },
   { key: 'intake', flag: 'intake', text: 'How does work arrive? webhooks (needs a public URL) or polling (every 60s, works anywhere)', choices: INTAKES, when: notWorker },
   { key: 'architect', flag: 'architect', text: 'What starts the architect? on-active, on-save, on-assignment', choices: ARCHITECT },
@@ -263,7 +262,6 @@ export function envFor(a: Answers, secrets: Record<string, string>, existing: Re
     TEAM_ROLE: a.role,
     TRACKER: a.tracker === 'github-issues' ? 'github-issues' : a.tracker,
     CODE_HOST: a.codeHost,
-    PROJECTS_HOST_DIR: a.projectsDir ?? '',
     WEBHOOK_SECRET: gen('WEBHOOK_SECRET'),
     ADMIN_TOKEN: gen('ADMIN_TOKEN'),
     HOST_RUNNER_TOKEN: gen('HOST_RUNNER_TOKEN'),

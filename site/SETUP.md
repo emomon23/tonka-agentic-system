@@ -91,8 +91,7 @@ node agentic.mjs setup --yes --web \
   --role standalone --tracker jira --jira-url https://acme.atlassian.net --jira-email dev@acme.io \
   --code-host gitlab --gitlab-namespace acme --owner-email owner@acme.io \
   --intake polling --tunnel none --architect on-active --build after-architect \
-  --merge pr --deploy staging --stacks node,dotnet --budget 20 \
-  --projects-dir ~/agentic-projects
+  --merge pr --deploy staging --stacks node,dotnet --budget 20
 ```
 
 The installer prints a link like `http://127.0.0.1:PORT/?t=...`. **Ask the person to open it in their browser.** It lists each token they need, where to make it and which permissions to give, and it checks each one as they save. Point them to this table if they get stuck:
@@ -127,7 +126,7 @@ In Claude: Settings › Connectors › Add custom connector, URL `<public url>/c
 
 **What the public URL exposes, and how it's protected:** `/webhook*` (needs the webhook secret or a valid signature), `/claude` (OAuth 2.1 with PKCE; only email addresses the owner registered can sign in, and sign-in codes are sent only to Claude's own addresses or localhost), and the dashboard (same sign-in, session cookie). Everything else stays on the Docker network.
 
-**Who can steer the agents:** anyone who can write or edit a story tagged `autobuild` in an allowed project, and any connector user (including client accounts). The agents have a shell inside the engine container, so give tracker write access and connector accounts only to people you trust.
+**Who can steer the agents:** anyone who can write or edit a story tagged `autobuild` in an allowed project. The agents have a shell, but run as their own user: they can't read the engine's tokens, its database or project secrets, and they can write only the story they're working on. Stories that client accounts create, change or answer wait until the owner approves them (`approve_story` in Claude). Still, give tracker write access only to people you trust: story text steers what gets built.
 
 ## 7. Try it
 
@@ -138,7 +137,7 @@ Have them create a small story in the tracker, tag it `autobuild`, and trigger i
 - Change answers: `node agentic.mjs setup --reconfigure` (keeps tokens unless they enter new ones).
 - Check everything again: `node agentic.mjs verify`.
 - Update: download the newest `agentic.mjs` and run `node agentic.mjs setup --reconfigure --yes`; it moves `ENGINE_VERSION` in `.env` and pulls the new images.
-- Remove: `node agentic.mjs uninstall` stops the containers and deletes `.env` (project folders and `data/` stay). Then revoke the tokens at the pages above.
+- Remove: `node agentic.mjs uninstall` stops the containers and deletes `.env`. The engine's data and the project clones stay in the Docker volumes `tonka-agents-data` and `tonka-projects` (delete them with `docker volume rm` if you want them gone). Then revoke the tokens at the pages above.
 
 ## Team mode in short
 
