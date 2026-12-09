@@ -22,7 +22,8 @@ describe('agent isolation', () => {
   it('refuses a helper that does not switch user', () => {
     const dir = mkdtempSync(join(tmpdir(), 'iso-'))
     const fake = join(dir, 'run-as-agent')
-    writeFileSync(fake, '#!/bin/sh\nexec "$@"\n')
+    // Reports a uid other than the agent's whatever user runs the tests (CI runners are 1001).
+    writeFileSync(fake, '#!/bin/sh\n[ "$1" = id ] && { echo 4242; exit 0; }\nexec "$@"\n')
     chmodSync(fake, 0o755)
     expect(initIsolation('auto', fake).enabled).toBe(false)
     expect(() => initIsolation('required', fake)).toThrow(/did not switch/)
