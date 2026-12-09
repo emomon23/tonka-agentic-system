@@ -199,7 +199,7 @@ describe('GitHub and Jira webhooks', () => {
     expect((await post(body('labeled', {}, 'agent-bot'))).json()).toEqual({ ignored: 'changed by the agent identity' })
   })
 
-  it('Jira: accepts X-Hub-Signature or ?secret=, and maps issue events', async () => {
+  it('Jira: accepts only X-Hub-Signature (never ?secret=), and maps issue events', async () => {
     const t = setup()
     const raw = JSON.stringify({ webhookEvent: 'jira:issue_updated', user: { accountId: 'acc-jordan' }, issue: { id: '20001', key: 'ANC-1', fields: { summary: 'S', updated: '2026-12-07T10:00:00.000+0000', project: { id: '10000' } } } })
     const post = (url: string, headers: Record<string, string> = {}) => t.app.inject({ method: 'POST', url, headers: { 'content-type': 'application/json', ...headers }, payload: raw })
@@ -209,7 +209,8 @@ describe('GitHub and Jira webhooks', () => {
     const ev = claimNext(t.db)!
     expect(ev).toMatchObject({ work_item_id: t.jira.idForIssue('20001', 'jira:10000'), event_type: 'workitem.updated' })
     expect(t.refs.get(ev.work_item_id)).toMatchObject({ tracker: 'jira', native: '20001', projectId: 'jira:10000' })
-    expect((await post(`/webhook/jira?secret=${SECRET}`)).json()).toEqual({ duplicate: true })
+    expect((await post(`/webhook/jira?secret=${SECRET}`)).statusCode).toBe(401)
+    expect((await post('/webhook/jira', { 'x-hub-signature': t.sign(raw) })).json()).toEqual({ duplicate: true })
   })
 
   it('a new GitHub issue in an unregistered repo routes to the bootstrap, repo URL from its text', async () => {

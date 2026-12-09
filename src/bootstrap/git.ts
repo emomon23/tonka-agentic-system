@@ -42,6 +42,10 @@ export interface Git {
   // conflict the merge is left in progress and the conflicted files are returned.
   mergeBaseInto(dir: string, wt: string, base: string): Promise<{ upToDate: boolean; conflicts: string[] }>
   abortMerge(wt: string): Promise<void>
+  // The content of `path` at `ref` (e.g. origin/main), or null if it isn't there.
+  readAtRef?(dir: string, ref: string, path: string): Promise<string | null>
+  // Files the branch checked out in `wt` changes compared with origin/<base>.
+  diffFiles?(wt: string, base: string): Promise<string[]>
   // Promotion (src/deploy): the release worktree at `path`, detached at `sha` (created if
   // missing). Production is built from it, so staging keeps using the main folder.
   checkoutRelease?(dir: string, path: string, sha: string): Promise<void>
@@ -50,6 +54,19 @@ export interface Git {
 }
 
 const IGNORABLE = /^(readme(\..*)?|license(\..*)?|\.gitignore|\.gitattributes|\.git)$/i
+
+// Config every engine git command carries, whatever the repo's own config says.
+export const GIT_SAFETY = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false']
+
+// The only environment engine git gets: no engine secrets (the code host token goes in
+// per command through authArgs). Proxy and CA settings pass through so networks that
+// need them still work.
+const GIT_ENV_PASS = /^(PATH|HOME|LANG|LC_ALL|TZ|TMPDIR|HTTPS?_PROXY|NO_PROXY|https?_proxy|no_proxy|SSL_CERT_FILE|SSL_CERT_DIR|GIT_SSL_CAINFO|NODE_EXTRA_CA_CERTS)$/
+export function gitEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1' }
+  for (const [k, v] of Object.entries(source)) if (v !== undefined && GIT_ENV_PASS.test(k)) env[k] = v
+  return env
+}
 
 export interface GitIdentity {
   name: string
@@ -60,7 +77,9 @@ export interface GitIdentity {
 export function createGit(auth: { args: string[]; secrets: string[] } = { args: [], secrets: [] }, author: GitIdentity = AGENT_AUTHOR): Git {
   const secrets = auth.secrets
   const authArgs = auth.args
-  const identity = ['-c', `user.name=${author.name}`, '-c', `user.email=${author.email}`]
+  // Hooks and fsmonitor are off: an agent can write to a worktree's .git, and anything
+  // git runs from there would run here, in the engine.
+  const identity = [...GIT_SAFETY, '-c', `user.name=${author.name}`, '-c', `user.email=${author.email}`]
   // One git command at a time per repository: stories running in parallel share the
   // main clone's .git (refs, packs, worktree list).
   const git = (dir: string | undefined, args: string[], auth = false): Promise<ExecResult> =>
@@ -69,7 +88,7 @@ export function createGit(auth: { args: string[]; secrets: string[] } = { args: 
         cwd: dir,
         secrets,
         timeoutMs: 10 * 60_000,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+        env: gitEnv(),
       }),
     )
 
@@ -225,6 +244,19 @@ export function createGit(auth: { args: string[]; secrets: string[] } = { args: 
     async abortMerge(wt) {
       await git(wt, ['merge', '--abort']).catch(() => undefined)
     },
+    async readAtRef(dir, ref, path) {
+      try {
+        return (await git(dir, ['show', `${ref}:${path}`])).stdout
+      } catch {
+        return null
+      }
+    },
+
+    async diffFiles(wt, base) {
+      const out = await git(wt, ['diff', '--name-only', '--no-renames', `origin/${base}...HEAD`])
+      return out.stdout.split('\n').map((l) => l.trim()).filter(Boolean)
+    },
+
     async changedFiles(dir) {
       const out = await git(dir, ['status', '--porcelain'])
       return out.stdout

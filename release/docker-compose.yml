@@ -13,7 +13,7 @@ name: tonka-agentic
 
 services:
   agents:
-    image: ${ENGINE_IMAGE:-ghcr.io/emomon23/tonka-agentic-system}:${ENGINE_VERSION:?set ENGINE_VERSION in .env}
+    image: ${ENGINE_IMAGE:-ghcr.io/emomon23/tonka-agentic-system}:${ENGINE_VERSION:?set ENGINE_VERSION in .env}${ENGINE_DIGEST:+@${ENGINE_DIGEST}}
     env_file: .env
     environment:
       DATA_DIR: /app/data
@@ -49,7 +49,7 @@ services:
       - tonkasource-db
 
   host-runner:
-    image: ${ENGINE_IMAGE:-ghcr.io/emomon23/tonka-agentic-system}-host-runner:${ENGINE_VERSION:?set ENGINE_VERSION in .env}
+    image: ${ENGINE_IMAGE:-ghcr.io/emomon23/tonka-agentic-system}-host-runner:${ENGINE_VERSION:?set ENGINE_VERSION in .env}${HOST_RUNNER_DIGEST:+@${HOST_RUNNER_DIGEST}}
     environment:
       HOST_RUNNER_TOKEN: ${HOST_RUNNER_TOKEN:-}
       APPS_DOMAIN: ${APPS_DOMAIN:-localhost}
@@ -97,7 +97,7 @@ services:
       - tonkasource-apps
 
   cloudflared:
-    image: cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared:2026.12.0
     profiles: [cloudflared]
     command: tunnel --no-autoupdate run
     environment:
@@ -109,7 +109,7 @@ services:
       - default
 
   ngrok:
-    image: ngrok/ngrok:latest
+    image: ngrok/ngrok:3.39.13-alpine
     profiles: [ngrok]
     entrypoint: ["/bin/sh", "-c"]
     command: ['exec ngrok http agents:3000 $${NGROK_DOMAIN:+--url=$$NGROK_DOMAIN}']

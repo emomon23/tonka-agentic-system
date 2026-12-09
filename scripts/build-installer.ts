@@ -5,6 +5,11 @@ import { build } from 'esbuild'
 
 const version = (JSON.parse(readFileSync('package.json', 'utf8')) as { version: string }).version
 const compose = readFileSync('release/docker-compose.yml', 'utf8')
+// The release workflow passes the digests of the images it just pushed, so the installer
+// pins them (a re-pushed tag cannot change what an install runs).
+const digest = (v: string | undefined) => (v && /^sha256:[0-9a-f]{64}$/.test(v) ? v : undefined)
+const digests = { engine: digest(process.env.ENGINE_DIGEST), hostRunner: digest(process.env.HOST_RUNNER_DIGEST) }
+if (process.env.REQUIRE_DIGESTS === '1' && (!digests.engine || !digests.hostRunner)) throw new Error('ENGINE_DIGEST and HOST_RUNNER_DIGEST are required')
 const stacks = readdirSync('stacks')
   .filter((f) => f.endsWith('.yaml'))
   .map((name) => ({ name, text: readFileSync(`stacks/${name}`, 'utf8') }))
@@ -26,6 +31,7 @@ await build({
           loader: 'ts',
           contents:
             `export const INSTALLER_VERSION = ${JSON.stringify(version)}\n` +
+            `export const IMAGE_DIGESTS = ${JSON.stringify(digests)}\n` +
             `export const releaseCompose = () => ${JSON.stringify(compose)}\n` +
             `const STACKS = ${JSON.stringify(stacks)}\n` +
             'export const stackFiles = () => STACKS\n',

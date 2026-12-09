@@ -393,10 +393,12 @@ describe('OAuth + MCP over HTTP', () => {
     expect(auth.body).toContain('Sign in with Google')
     expect(auth.body).not.toContain('Sign in with Microsoft')
     const reqId = /req=([^"&]+)/.exec(auth.body)![1]!
-    const login = await app.inject({ url: `/oauth/login/google?req=${reqId}` })
+    expect(String(auth.headers['set-cookie'])).toContain(`tsa_login=${reqId}`)
+    const cookie = `tsa_login=${reqId}`
+    const login = await app.inject({ url: `/oauth/login/google?req=${reqId}`, headers: { cookie } })
     expect(login.statusCode).toBe(302)
     expect(login.headers.location).toContain('accounts.google.com')
-    const cb = await app.inject({ url: `/oauth/callback/google?code=gcode&state=${reqId}` })
+    const cb = await app.inject({ url: `/oauth/callback/google?code=gcode&state=${reqId}`, headers: { cookie } })
     return { cb, clientId, verifier }
   }
 

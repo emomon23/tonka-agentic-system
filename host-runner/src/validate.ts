@@ -7,7 +7,7 @@ import { z } from 'zod'
 // env_file and restart policy are set here, not by the project.
 
 export const SLUG = /^[a-z0-9][a-z0-9-]{0,49}$/
-export const RESERVED = new Set(['www', 'agents', 'api', 'mail', 'admin', 'claude', 'traefik', 'host-runner', 'tonkasource-agents'])
+export const RESERVED = new Set(['www', 'agents', 'api', 'mail', 'admin', 'claude', 'traefik', 'host-runner', 'tonkasource-agents', 'tonka-agentic', 'tonkasource-apps', 'tonkasource-db'])
 export const APPS_NETWORK = 'tonkasource-apps'
 export const DB_NETWORK = 'tonkasource-db'
 

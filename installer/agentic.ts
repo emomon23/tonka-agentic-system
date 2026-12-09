@@ -37,7 +37,7 @@ import {
   type Layout,
   type SecretSpec,
 } from './lib.ts'
-import { INSTALLER_VERSION, releaseCompose, stackFiles } from './embedded.ts'
+import { IMAGE_DIGESTS, INSTALLER_VERSION, releaseCompose, stackFiles } from './embedded.ts'
 import { collectSecretsViaWeb } from './secrets-form.ts'
 
 const say = (s = '') => process.stdout.write(s + '\n')
@@ -122,7 +122,9 @@ async function gatherSecrets(a: Answers, existing: Record<string, string>, useWe
   const got: Record<string, string> = {}
   const missing: SecretSpec[] = []
   for (const s of specs) {
-    const v = process.env[s.name]?.trim() || (s.name === 'GITHUB_TOKEN' ? ghToken() : '') || (s.name === 'OWNER_PASSWORD' ? '' : existing[s.name])
+    // gh's own login token usually has far more rights than the agents need: only used on request.
+    const fromGh = s.name === 'GITHUB_TOKEN' && process.env.AGENTIC_USE_GH_TOKEN === '1' ? ghToken() : ''
+    const v = process.env[s.name]?.trim() || (s.name === 'OWNER_PASSWORD' ? '' : existing[s.name]) || fromGh
     if (v) got[s.name] = v
     else if (!(s.name === 'OWNER_PASSWORD' && existing.OWNER_PASSWORD_HASH)) missing.push(s)
   }
@@ -285,7 +287,7 @@ async function setup(flags: Record<string, string>, bools: Set<string>, dir: str
   const useWeb = bools.has('web') || (!tty && !bools.has('no-web'))
   const secrets = await gatherSecrets(a, existing, useWeb)
 
-  const env = { ...(layout === 'install' ? installEnv(INSTALLER_VERSION, existing) : {}), ...envFor(a, secrets, existing) }
+  const env = { ...(layout === 'install' ? installEnv(INSTALLER_VERSION, existing, IMAGE_DIGESTS) : {}), ...envFor(a, secrets, existing) }
   if (secrets.OWNER_PASSWORD) env.OWNER_PASSWORD_HASH = await hashPassword(secrets.OWNER_PASSWORD)
   if (a.projectsDir) mkdirSync(a.projectsDir, { recursive: true })
   if (layout === 'install') prepareInstallFolder(dir)

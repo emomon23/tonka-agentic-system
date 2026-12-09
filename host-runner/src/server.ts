@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { readFile, rm, writeFile } from 'node:fs/promises'
+import { readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { join, posix } from 'node:path'
 import { parse } from 'yaml'
@@ -95,12 +95,23 @@ async function deploy(slug: string, env?: Env) {
   const projectDir = join(PROJECTS_DIR, inst.folder)
   const composeFile = join(projectDir, 'deploy', 'compose.yml')
   if (!existsSync(composeFile)) throw new ComposeError(`${inst.folder}: deploy/compose.yml not found`)
+  if (!(await realInside(PROJECTS_DIR, projectDir)) || !(await realInside(projectDir, composeFile))) {
+    throw new ComposeError(`${inst.folder}: the project folder or deploy/compose.yml is a symlink`)
+  }
   const secretsFile = join(SECRETS_DIR, inst.secrets)
   const normalized = normalizeCompose(parse(await readFile(composeFile, 'utf8')), {
     projectDir,
     composeFile,
     secretsFile: existsSync(secretsFile) ? secretsFile : null,
   })
+  for (const [name, svc] of Object.entries(normalized.services)) {
+    const b = svc.build as { context: string; dockerfile?: string } | undefined
+    if (!b) continue
+    const dockerfile = posix.join(b.context, b.dockerfile ?? 'Dockerfile')
+    if (!(await realInside(projectDir, b.context)) || (existsSync(dockerfile) && !(await realInside(projectDir, dockerfile)))) {
+      throw new ComposeError(`services.${name}.build: the build folder or Dockerfile is a symlink`)
+    }
+  }
   const runFile = `/tmp/compose-${inst.name}.json`
   await writeFile(runFile, JSON.stringify(normalized, null, 2))
   log('deploying', { slug, env: env ?? 'default' })
@@ -145,6 +156,19 @@ function inside(root: string, p: string) {
   return n === r || n.startsWith(`${r}/`)
 }
 
+// A folder that will be bind-mounted must be a real directory with no symlink anywhere in
+// its path below PROJECTS_DIR: Docker resolves symlinks in a mount source on the HOST, so a
+// worktree an agent swapped for a link to / would mount the host's root filesystem.
+async function realInside(root: string, p: string): Promise<boolean> {
+  try {
+    const real = await realpath(p)
+    const realRoot = await realpath(root)
+    return real === posix.normalize(p).replace(/\/+$/, '') && inside(realRoot, real)
+  } catch {
+    return false
+  }
+}
+
 function issueTicket(body: Record<string, unknown>) {
   const root = typeof body.root === 'string' ? posix.normalize(body.root).replace(/\/+$/, '') : ''
   const images = Array.isArray(body.images) ? body.images.filter((i): i is string => typeof i === 'string' && IMAGE_RE.test(i)) : []
@@ -169,6 +193,14 @@ async function execTool(req: IncomingMessage) {
   const argv = Array.isArray(b.argv) ? b.argv.filter((a): a is string => typeof a === 'string') : []
   if (!t.images.has(image)) return { status: 403, body: { ok: false, error: `image ${image} is not allowed by this ticket` } }
   if (!cwd.startsWith('/') || !inside(t.root, cwd)) return { status: 403, body: { ok: false, error: `cwd must be inside ${t.root}` } }
+  if (!(await realInside(PROJECTS_DIR, t.root)) || !(await realInside(t.root, cwd))) {
+    log('exec refused: symlink in path', { root: t.root, cwd })
+    return { status: 403, body: { ok: false, error: 'the folder (or a folder above it) is a symlink; refusing to mount it' } }
+  }
+  const homeDir = posix.join(PROJECTS_DIR, '.toolchain-home')
+  if (existsSync(homeDir) && !(await realInside(PROJECTS_DIR, homeDir))) {
+    return { status: 403, body: { ok: false, error: '.toolchain-home is a symlink; refusing to mount it' } }
+  }
   if (!argv.length || !/^[A-Za-z0-9._+-]+$/.test(argv[0]!)) return { status: 400, body: { ok: false, error: 'argv[0] must be a command name' } }
   const env: string[] = []
   for (const [k, v] of Object.entries((b.env ?? {}) as Record<string, unknown>).slice(0, 200)) {

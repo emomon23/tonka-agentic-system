@@ -18,7 +18,7 @@ import { RefStore } from './tracker/refs.js'
 import { createNotifier } from './notify.js'
 import { runStory } from './story/index.js'
 import { runCreateRepo } from './story/createRepo.js'
-import { registerConnector } from './connector/http.js'
+import { DEFAULT_REDIRECT_HOSTS, registerConnector } from './connector/http.js'
 import { ConnectorStore } from './connector/store.js'
 import { ConnectorTools } from './connector/tools.js'
 import { PortalData } from './portal/data.js'
@@ -453,7 +453,7 @@ async function main() {
     },
     setupCheck: (write) => setupCheck({ tracker: ado, codeHost, autobuildTag: cfg.AUTOBUILD_TAG, write }),
     extend: (a) => {
-      registerConnector(a, { store, tools, log, baseUrl: cfg.PUBLIC_BASE_URL, providers, password: ownerPassword })
+      registerConnector(a, { store, tools, log, baseUrl: cfg.PUBLIC_BASE_URL, providers, password: ownerPassword, redirectHosts: [...DEFAULT_REDIRECT_HOSTS, ...(cfg.CONNECTOR_REDIRECT_HOSTS ?? '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean)] })
       if (cfg.GOOGLE_CLIENT_ID && cfg.GOOGLE_CLIENT_SECRET) {
         registerDriveConnect(a, { db, store, log, baseUrl: cfg.PUBLIC_BASE_URL, clientId: cfg.GOOGLE_CLIENT_ID, clientSecret: cfg.GOOGLE_CLIENT_SECRET, scope: cfg.GOOGLE_DRIVE_SCOPE })
       }

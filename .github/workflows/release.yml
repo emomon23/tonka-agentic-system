@@ -4,6 +4,8 @@ name: release
 #   ghcr.io/<owner>/tonka-agentic-system:X.Y.Z (+ latest)              the engine
 #   ghcr.io/<owner>/tonka-agentic-system-host-runner:X.Y.Z (+ latest)  host-runner
 #   a GitHub release with agentic.mjs (the installer) and its SHA-256
+# Every artifact gets a signed build-provenance attestation (gh attestation verify), and the
+# installer pins the image digests it was released with.
 on:
   push:
     tags: ['v*.*.*']
@@ -20,8 +22,8 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
@@ -34,7 +36,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - name: gitleaks
-        run: docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:latest dir /repo --redact --exit-code 1
+        run: docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 dir /repo --redact --exit-code 1
 
   build:
     needs: check
@@ -48,9 +50,9 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -58,7 +60,7 @@ jobs:
       - id: name
         run: echo "ref=${IMAGE}${{ matrix.image == 'host-runner' && '-host-runner' || '' }}" >> "$GITHUB_OUTPUT"
       - id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: ${{ matrix.image == 'host-runner' && 'host-runner' || '.' }}
           platforms: linux/${{ matrix.arch }}
@@ -73,7 +75,7 @@ jobs:
           mkdir -p digests
           d="${{ steps.build.outputs.digest }}"
           touch "digests/${d#sha256:}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: digests-${{ matrix.image }}-${{ matrix.arch }}
           path: digests/*
@@ -88,44 +90,96 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: digests-${{ matrix.image }}-*
           merge-multiple: true
           path: digests
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - working-directory: digests
+      - id: manifest
+        working-directory: digests
         run: |
           ref="${IMAGE}${{ matrix.image == 'host-runner' && '-host-runner' || '' }}"
           docker buildx imagetools create -t "$ref:${{ needs.check.outputs.version }}" -t "$ref:latest" $(printf "$ref@sha256:%s " *)
-          docker buildx imagetools inspect "$ref:${{ needs.check.outputs.version }}"
+          digest="$(docker buildx imagetools inspect "$ref:${{ needs.check.outputs.version }}" --format '{{json .Manifest}}' | jq -r .digest)"
+          echo "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          mkdir -p ../image-digest && echo "$digest" > "../image-digest/${{ matrix.image }}"
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-name: ${{ steps.manifest.outputs.ref }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: image-digest-${{ matrix.image }}
+          path: image-digest/*
+          retention-days: 1
 
+  # Built without write access to the repo (npm ci runs dependency install scripts).
   installer:
     needs: [check, manifest]
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
+      contents: read
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: image-digest-*
+          merge-multiple: true
+          path: image-digest
       - run: npm ci
-      - run: npm run build:installer
+      - run: |
+          ENGINE_DIGEST="$(cat image-digest/engine)" HOST_RUNNER_DIGEST="$(cat image-digest/host-runner)" REQUIRE_DIGESTS=1 npm run build:installer
       - run: |
           cd dist-installer
           [ "$(node agentic.mjs version)" = "${{ needs.check.outputs.version }}" ]
           sha256sum agentic.mjs > agentic.mjs.sha256
+          cp ../image-digest/engine engine.digest && cp ../image-digest/host-runner host-runner.digest
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: dist-installer/agentic.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: installer
+          path: dist-installer/*
+          retention-days: 1
+
+  # The only job that can write to the repo: it runs no project code.
+  release:
+    needs: [check, installer]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: installer
+          path: dist-installer
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist-installer/agentic.mjs dist-installer/agentic.mjs.sha256 \
-            --title "Tonka Agentic System ${{ needs.check.outputs.version }}" \
-            --notes "Install: see https://github.com/${{ github.repository }}#set-it-up. Images: ${IMAGE}:${{ needs.check.outputs.version }} and ${IMAGE}-host-runner:${{ needs.check.outputs.version }} (amd64, arm64)."
+          v="${{ needs.check.outputs.version }}"
+          gh release create "$GITHUB_REF_NAME" --repo "${{ github.repository }}" dist-installer/agentic.mjs dist-installer/agentic.mjs.sha256 \
+            --title "Tonka Agentic System $v" \
+            --notes "Install: see https://github.com/${{ github.repository }}#set-it-up.
+
+          Images (amd64, arm64): ${IMAGE}:$v@$(cat dist-installer/engine.digest) and ${IMAGE}-host-runner:$v@$(cat dist-installer/host-runner.digest).
+
+          Verify the installer: \`gh attestation verify agentic.mjs --repo ${{ github.repository }}\` (SHA-256: $(cut -d' ' -f1 dist-installer/agentic.mjs.sha256))."

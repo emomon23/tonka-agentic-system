@@ -22,7 +22,7 @@ export interface ProjectRow {
 
 export type RepoMode = 'github' | 'local'
 
-export const RESERVED_SLUGS = new Set(['www', 'agents', 'api', 'mail', 'admin', 'claude', 'traefik', 'host-runner'])
+export const RESERVED_SLUGS = new Set(['www', 'agents', 'api', 'mail', 'admin', 'claude', 'traefik', 'host-runner', 'tonkasource-agents', 'tonka-agentic', 'tonkasource-apps', 'tonkasource-db'])
 
 export function slugify(name: string): string {
   const s = name

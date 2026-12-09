@@ -7,6 +7,9 @@ const repo = (p: string) => new URL(`../${p}`, import.meta.url)
 
 export const INSTALLER_VERSION: string = (JSON.parse(readFileSync(repo('package.json'), 'utf8')) as { version: string }).version
 
+// The release images' digests (sha256:...), filled in by the release build; none in a checkout.
+export const IMAGE_DIGESTS: { engine?: string; hostRunner?: string } = {}
+
 export const releaseCompose = (): string => readFileSync(repo('release/docker-compose.yml'), 'utf8')
 
 export const stackFiles = (): { name: string; text: string }[] =>

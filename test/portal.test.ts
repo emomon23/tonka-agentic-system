@@ -97,10 +97,12 @@ function setup(team?: PortalDeps['team'], password?: PortalDeps['password']) {
     const u = new URL(String(start.headers.location))
     expect(u.host).toBe('accounts.google.com')
     expect(u.searchParams.get('redirect_uri')).toBe(`${BASE}/oauth/callback/google`)
-    const cb = await app.inject({ url: `/oauth/callback/google?code=c&state=${u.searchParams.get('state')}` })
+    expect(String(start.headers['set-cookie'])).toContain(`tsa_login=${u.searchParams.get('state')}`)
+    const cb = await app.inject({ url: `/oauth/callback/google?code=c&state=${u.searchParams.get('state')}`, headers: { cookie: `tsa_login=${u.searchParams.get('state')}` } })
     return cb
   }
-  const cookieOf = (cb: { headers: Record<string, unknown> }) => String(cb.headers['set-cookie']).split(';')[0]!
+  const cookieOf = (cb: { headers: Record<string, unknown> }) =>
+    ([cb.headers['set-cookie']].flat().map(String).find((c) => c.startsWith('tsa_session=')) ?? '').split(';')[0]!
   return { db, store, tools, ado, items, app, signIn, cookieOf, data }
 }
 
@@ -128,7 +130,7 @@ describe('portal', () => {
   it('refuses people who are not registered, and ends access when someone is removed', async () => {
     const refused = await t.signIn('stranger@example.com')
     expect(refused.statusCode).toBe(403)
-    expect(refused.headers['set-cookie']).toBeUndefined()
+    expect(String(refused.headers['set-cookie'] ?? '')).not.toContain('tsa_session=')
 
     t.tools.registerUser(OWNER, JESSY, 'client')
     const cookie = t.cookieOf(await t.signIn(JESSY))

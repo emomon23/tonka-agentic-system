@@ -128,11 +128,10 @@ export function buildServer(deps: ServerDeps) {
       return accept(req, reply, parseGithubIssuesHook(req.headers['x-github-event'], req.body, deps.githubIssues, deps.trackerAgentIdentity))
     })
 
-    // Jira signs with X-Hub-Signature when the webhook has a secret; older setups pass
-    // the secret in the URL (?secret=...).
+    // Jira signs with X-Hub-Signature (the webhook's secret). A secret in the URL is not
+    // accepted: URLs end up in logs and proxies.
     signed.post('/webhook/jira', async (req, reply) => {
-      const q = (req.query ?? {}) as { secret?: unknown }
-      if (!hmacMatches(req.headers['x-hub-signature'], raw(req), deps.webhookSecret) && !secretMatches(q.secret, deps.webhookSecret)) {
+      if (!hmacMatches(req.headers['x-hub-signature'], raw(req), deps.webhookSecret)) {
         req.log.warn({ ip: req.ip }, 'Jira webhook rejected: bad or missing signature')
         return reply.code(401).send({ error: 'unauthorized' })
       }

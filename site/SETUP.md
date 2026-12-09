@@ -44,6 +44,14 @@ curl -fsSLO https://github.com/emomon23/tonka-agentic-system/releases/latest/dow
 node agentic.mjs version
 ```
 
+**Verify it before running it.** Every release is built by GitHub Actions in the public repo and carries a signed build-provenance attestation. If the GitHub CLI is installed:
+
+```
+gh attestation verify agentic.mjs --repo emomon23/tonka-agentic-system
+```
+
+It must report a verified attestation from `emomon23/tonka-agentic-system`'s release workflow. Without `gh`, compare `sha256sum agentic.mjs` (PowerShell: `Get-FileHash agentic.mjs`) with the SHA-256 in the release notes. Stop if either check fails. The installer pins the engine images by digest, so a re-pushed image tag can't change what runs.
+
 On Windows PowerShell, use `curl.exe` instead of `curl`. The engine itself runs from published Docker images (`ghcr.io/emomon23/tonka-agentic-system`); nothing is built on their computer.
 
 (Contributors working on the engine itself: `git clone https://github.com/emomon23/tonka-agentic-system.git`, `npm ci`, and run `node installer/agentic.ts` instead of `node agentic.mjs` in that checkout; images are then built from the code.)
@@ -66,10 +74,11 @@ Ask these one at a time, in this order, and keep the answers for step 4. Skip a 
    - Team workers always poll.
 6. **What starts the architect agent** (it turns a story into tasks)? `on-active` (the story is set Active) [default], `on-save` (a new story is saved), or `on-assignment` (assigned to anyone, or to a named person: ask who).
 7. **What starts the developer agents?** `after-architect` (right after the architect saves the tasks) [default], or `on-active` (when someone sets the story Active).
-8. **When a story's work is done:** `pr` (open a pull request for a person to merge) [default], or `auto` (merge to main when all checks pass).
+8. **When a story's work is done:** `pr` (open a pull request for a person to merge) [default], or `auto` (merge to main when all checks pass). With `auto`, AI-written code reaches main and staging without a human review; a story that changes `.agents/`, CI or deploy files always opens a pull request instead. Recommend `pr` until they trust the results.
 9. **When main changes:** `staging` (deploy to a staging site; production is promoted by hand from the dashboard or Claude) [default], or `none`.
 10. **Which tech stacks** do their projects use? `node`, `python`, `dotnet`, `java`, `go`, `ruby`, `php`, or others (comma-separated).
 11. **Spending limit per story** in US dollars [20].
+12. **Which existing projects may the agents work on?** Project slugs, comma-separated [none]. Projects created later through Claude are always allowed. `*` allows every project in the tracker and is not recommended.
 
 Tell them only stories with the `autobuild` tag are worked on, whatever the triggers.
 
@@ -92,7 +101,7 @@ The installer prints a link like `http://127.0.0.1:PORT/?t=...`. **Ask the perso
 |---|---|---|
 | Azure DevOps PAT | `https://dev.azure.com/<org>/_usersSettings/tokens` | **This organization only.** Work Items: Read, write & manage; Project and Team: Read; Code: Read, write & manage (only for ADO Repos). Note the expiry date. |
 | Jira API token | https://id.atlassian.com/manage-profile/security/api-tokens | the account whose email they gave |
-| GitHub | https://github.com/settings/personal-access-tokens/new, or leave empty if `gh auth login` is done | Contents, Pull requests, Workflows, Administration (and Issues for GitHub Issues): read and write |
+| GitHub | https://github.com/settings/personal-access-tokens/new (fine-grained; limit it to the repos the agents should touch) | Contents, Pull requests, Workflows (and Issues for GitHub Issues): read and write. Administration: read and write only if the agents should create and delete repos. |
 | GitLab PAT | `<gitlab>/-/user_settings/personal_access_tokens` | `api`, `write_repository` |
 | Anthropic API key | https://console.anthropic.com/settings/keys | also set a monthly spend limit there |
 | Team join code (workers) | the team server's **Team** page, "Add worker" | — |
@@ -115,6 +124,10 @@ Register a webhook in the tracker pointing at the engine:
 ## 6. Connect Claude (optional, not for workers)
 
 In Claude: Settings › Connectors › Add custom connector, URL `<public url>/claude`. They sign in with the owner email (password, Google or Microsoft). From Claude they can then create projects and stories, see status, change triggers and promote staging to production.
+
+**What the public URL exposes, and how it's protected:** `/webhook*` (needs the webhook secret or a valid signature), `/claude` (OAuth 2.1 with PKCE; only email addresses the owner registered can sign in, and sign-in codes are sent only to Claude's own addresses or localhost), and the dashboard (same sign-in, session cookie). Everything else stays on the Docker network.
+
+**Who can steer the agents:** anyone who can write or edit a story tagged `autobuild` in an allowed project, and any connector user (including client accounts). The agents have a shell inside the engine container, so give tracker write access and connector accounts only to people you trust.
 
 ## 7. Try it
 

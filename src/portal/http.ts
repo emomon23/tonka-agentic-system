@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import type { Logger } from 'pino'
 import { escapeHtml } from '../util/html.js'
-import { clientIp, page, SESSION_COOKIE, sessionCookie } from '../connector/http.js'
+import { clientIp, loginCookie, page, SESSION_COOKIE, sessionCookie } from '../connector/http.js'
 import { authorizeUrl, type Provider, type ProviderConfig } from '../connector/oidc.js'
 import { noAccess, PORTAL_CLIENT_ID, type ConnectorStore, type User } from '../connector/store.js'
 import { ToolError, type ConnectorTools, type Environments } from '../connector/tools.js'
@@ -119,7 +119,7 @@ export function registerPortal(app: FastifyInstance, d: PortalDeps): void {
     const cfg = d.providers[provider]
     if (!cfg) return reply.code(404).send({ error: 'not found' })
     const pending = d.store.createPending({ clientId: PORTAL_CLIENT_ID, redirectUri: '/', state: null, codeChallenge: '-' })
-    return reply.redirect(authorizeUrl(provider, cfg, `${base}/oauth/callback/${provider}`, pending.id, pending.nonce))
+    return reply.header('Set-Cookie', loginCookie(pending.id)).redirect(authorizeUrl(provider, cfg, `${base}/oauth/callback/${provider}`, pending.id, pending.nonce))
   })
 
   app.post('/login/password', async (req, reply) => {

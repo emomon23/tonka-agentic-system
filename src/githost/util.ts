@@ -1,9 +1,10 @@
 import { run } from '../util/exec.js'
+import { GIT_SAFETY, gitEnv } from '../bootstrap/git.js'
 import type { CiResult } from './types.js'
 
 // The origin URL of a clone or worktree (credentials stripped).
 export async function originUrl(dir: string): Promise<string> {
-  const r = await run('git', ['remote', 'get-url', 'origin'], { cwd: dir, timeoutMs: 15_000 })
+  const r = await run('git', [...GIT_SAFETY, 'remote', 'get-url', 'origin'], { cwd: dir, env: gitEnv(), timeoutMs: 15_000 })
   return r.stdout.trim().replace(/^(https?:\/\/)[^@/]+@/, '$1')
 }
 

@@ -27,7 +27,38 @@ export interface ConnectorHttpDeps {
   exchange?: typeof exchangeCode // injectable for tests
   // The owner's built-in password sign-in (OWNER_EMAIL + OWNER_PASSWORD_HASH).
   password?: PasswordLogin
+  // Hosts an OAuth client may send the sign-in code to (besides localhost, for CLIs).
+  // Default: Claude's own (CONNECTOR_REDIRECT_HOSTS adds more).
+  redirectHosts?: string[]
 }
+
+export const DEFAULT_REDIRECT_HOSTS = ['claude.ai', 'claude.com']
+const isLoopback = (u: string) => /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(u)
+export function redirectAllowed(uri: string, hosts: string[] = DEFAULT_REDIRECT_HOSTS): boolean {
+  if (isLoopback(uri)) return true
+  try {
+    const u = new URL(uri)
+    return u.protocol === 'https:' && hosts.some((h) => u.hostname === h || u.hostname.endsWith(`.${h}`))
+  } catch {
+    return false
+  }
+}
+
+// A sign-in started in a browser must finish in the same browser: the login page sets this
+// cookie to the pending sign-in's id, and the login, password and callback steps require
+// it. Without it, someone could start a sign-in for their own app and send the link to a
+// registered user, whose code would then go to them.
+export const LOGIN_COOKIE = 'tsa_login'
+export const loginCookie = (id: string) => `${LOGIN_COOKIE}=${id}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=900`
+const clearLoginCookie = `${LOGIN_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`
+export function cookieValue(req: FastifyRequest, name: string): string | undefined {
+  for (const part of String(req.headers.cookie ?? '').split(';')) {
+    const i = part.indexOf('=')
+    if (i > 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim()
+  }
+  return undefined
+}
+const sameBrowser = (req: FastifyRequest, id: string) => !!id && cookieValue(req, LOGIN_COOKIE) === id
 
 const ALLOWED_ORIGINS = new Set(['https://claude.ai', 'https://claude.com', 'https://www.claude.ai'])
 
@@ -51,7 +82,10 @@ export const SESSION_COOKIE = 'tsa_session'
 export const sessionCookie = (token: string, maxAgeMs = SESSION_TTL_MS) =>
   `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${Math.floor(maxAgeMs / 1000)}`
 
-export const clientIp = (req: FastifyRequest) => String(req.headers['cf-connecting-ip'] ?? req.ip)
+// Cloudflare's client-IP header is only trusted behind the Cloudflare tunnel
+// (TRUST_CF_HEADER=1); anywhere else a client could set it to dodge the rate limits.
+export const clientIp = (req: FastifyRequest) =>
+  String((process.env.TRUST_CF_HEADER === '1' ? req.headers['cf-connecting-ip'] : undefined) ?? req.ip)
 
 export function page(title: string, body: string): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -73,6 +107,9 @@ export function registerConnector(app: FastifyInstance, d: ConnectorHttpDeps): v
   const oauthLimit = limiter(60, 60_000)
   const mcpLimit = limiter(600, 60_000)
   const exchange = d.exchange ?? exchangeCode
+  const redirectHosts = d.redirectHosts?.length ? d.redirectHosts : DEFAULT_REDIRECT_HOSTS
+  const expired = (reply: FastifyReply, why = 'Start again from Claude.') =>
+    reply.code(400).type('text/html').header('Set-Cookie', clearLoginCookie).send(page('Sign-in error', `<h1>Sign-in expired</h1><p>${why}</p>`))
 
   app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_req, body, done) => {
     done(null, Object.fromEntries(new URLSearchParams(String(body))))
@@ -113,8 +150,11 @@ export function registerConnector(app: FastifyInstance, d: ConnectorHttpDeps): v
     if (limited(req, reply)) return
     const body = (req.body ?? {}) as { redirect_uris?: unknown; client_name?: unknown }
     const uris = Array.isArray(body.redirect_uris) ? body.redirect_uris.filter((u): u is string => typeof u === 'string') : []
-    const ok = uris.length > 0 && uris.length <= 10 && uris.every((u) => /^https:\/\/[^\s]+$/.test(u) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(u))
-    if (!ok) return reply.code(400).send({ error: 'invalid_redirect_uri', error_description: 'redirect_uris must be https (or http://localhost)' })
+    const ok = uris.length > 0 && uris.length <= 10 && uris.every((u) => !/\s/.test(u) && redirectAllowed(u, redirectHosts))
+    if (!ok) {
+      d.log.warn({ uris: uris.slice(0, 3) }, 'connector client registration refused: redirect host not allowed')
+      return reply.code(400).send({ error: 'invalid_redirect_uri', error_description: `redirect_uris must be on ${redirectHosts.join(', ')} (or http://localhost)` })
+    }
     const name = typeof body.client_name === 'string' ? body.client_name.slice(0, 100) : undefined
     const clientId = d.store.registerClient(uris, name)
     return reply.code(201).send({
@@ -133,7 +173,7 @@ export function registerConnector(app: FastifyInstance, d: ConnectorHttpDeps): v
     if (limited(req, reply)) return
     const q = req.query as Record<string, string | undefined>
     const client = q.client_id ? d.store.client(q.client_id) : undefined
-    if (!client || !q.redirect_uri || !client.redirect_uris.includes(q.redirect_uri)) {
+    if (!client || !q.redirect_uri || !client.redirect_uris.includes(q.redirect_uri) || !redirectAllowed(q.redirect_uri, redirectHosts)) {
       return reply.code(400).type('text/html').send(page('Sign-in error', '<h1>Sign-in error</h1><p>Unknown app or redirect address.</p>'))
     }
     const back = (params: Record<string, string>) => {
@@ -149,13 +189,15 @@ export function registerConnector(app: FastifyInstance, d: ConnectorHttpDeps): v
       .filter((p) => d.providers[p])
       .map((p) => `<a class="btn" href="${base}/oauth/login/${p}?req=${encodeURIComponent(pending.id)}">Sign in with ${p === 'google' ? 'Google' : 'Microsoft'}</a>`)
       .join('') + (d.password ? passwordForm(`${base}/oauth/password`, { req: pending.id }) : '')
+    const to = new URL(q.redirect_uri).host
     return reply
       .type('text/html')
       .header('Cache-Control', 'no-store')
+      .header('Set-Cookie', loginCookie(pending.id))
       .send(
         page(
           '' + brand.product + '',
-          `<h1>${brand.product}</h1><p>Sign in to connect ${escapeHtml(client.client_name ?? 'Claude')}. Only registered users can continue.</p>${buttons || '<p>No sign-in method is configured yet.</p>'}`,
+          `<h1>${brand.product}</h1><p>Sign in to connect ${escapeHtml(client.client_name ?? 'Claude')} (it will get access through <b>${escapeHtml(to)}</b>). Only registered users can continue.</p>${buttons || '<p>No sign-in method is configured yet.</p>'}`,
         ),
       )
   })
@@ -166,7 +208,8 @@ export function registerConnector(app: FastifyInstance, d: ConnectorHttpDeps): v
     const cfg = d.providers[provider]
     const id = String((req.query as { req?: string }).req ?? '')
     const pending = d.store.peekPending(id)
-    if (!cfg || !pending) return reply.code(400).type('text/html').send(page('Sign-in error', '<h1>Sign-in expired</h1><p>Start again from Claude.</p>'))
+    if (!cfg || !pending) return expired(reply)
+    if (!sameBrowser(req, id)) return expired(reply, 'This sign-in link was started in another browser. Start again from Claude.')
     return reply.redirect(authorizeUrl(provider, cfg, `${base}/oauth/callback/${provider}`, id, pending.provider_nonce))
   })
 
@@ -175,10 +218,10 @@ export function registerConnector(app: FastifyInstance, d: ConnectorHttpDeps): v
     const provider = req.params.provider as Provider
     const cfg = d.providers[provider]
     const q = req.query as Record<string, string | undefined>
-    const pending = q.state ? d.store.takePending(q.state) : undefined
-    if (!cfg || !pending || !q.code) {
-      return reply.code(400).type('text/html').send(page('Sign-in error', '<h1>Sign-in expired</h1><p>Start again from Claude.</p>'))
-    }
+    if (!q.state || !sameBrowser(req, q.state)) return expired(reply, 'This sign-in was started in another browser. Start again.')
+    const pending = d.store.takePending(q.state)
+    if (!cfg || !pending || !q.code) return expired(reply)
+    reply.header('Set-Cookie', clearLoginCookie)
     let email: string
     try {
       email = await exchange(provider, cfg, q.code, `${base}/oauth/callback/${provider}`, pending.provider_nonce, d.fetchImpl)
@@ -206,8 +249,9 @@ export function registerConnector(app: FastifyInstance, d: ConnectorHttpDeps): v
   app.post('/oauth/password', async (req, reply) => {
     if (limited(req, reply)) return
     const b = (req.body ?? {}) as Record<string, unknown>
-    const pending = typeof b.req === 'string' ? d.store.takePending(b.req) : undefined
-    if (!pending) return reply.code(400).type('text/html').send(page('Sign-in error', '<h1>Sign-in expired</h1><p>Start again from Claude.</p>'))
+    if (typeof b.req !== 'string' || !sameBrowser(req, b.req)) return expired(reply, 'This sign-in was started in another browser. Start again from Claude.')
+    const pending = d.store.takePending(b.req)
+    if (!pending) return expired(reply)
     const email = await checkPasswordLogin(d.password, b.email, b.password)
     if (!email || !d.store.activeUser(email)) {
       d.store.audit(typeof b.email === 'string' ? b.email.slice(0, 200) : '?', 'login', null, 'refused: wrong password')

@@ -5,6 +5,7 @@ import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Logger } from 'pino'
 import { changeTags, hasTag, type Story, type Tracker } from '../tracker/types.js'
+import { describeStory } from '../story/untrusted.js'
 import { escapeHtml } from '../util/html.js'
 import type { AgentRunner, AgentRunResult } from '../agents/run.js'
 import { agentEnv } from '../agents/run.js'
@@ -15,8 +16,8 @@ import { parseProjectConfig, PROJECT_CONFIG_PATH, type ProjectConfig } from '../
 import { dbIdent, readProjectSecrets, type ProjectDb } from '../provision/postgres.js'
 import type { ProjectRow, Registry } from '../router/registry.js'
 import { stepTracker, type StepLog } from '../steps.js'
-import { sh, type ExecResult } from '../util/exec.js'
-import type { Git } from './git.js'
+import { run, sh, type ExecResult } from '../util/exec.js'
+import { GIT_SAFETY, gitEnv, type Git } from './git.js'
 import { copyTemplate } from './scaffold.js'
 import { brand } from '../brand.js'
 
@@ -432,12 +433,6 @@ export async function runBootstrap(req: BootstrapRequest, deps: BootstrapDeps): 
 
 // ---- helpers ----------------------------------------------------------------------
 
-function describeStory(wi: Story): string {
-  const title = wi.title
-  const desc = stripHtml(wi.description)
-  const ac = stripHtml(wi.acceptance)
-  return [`Story #${wi.id}: ${title}`, desc && `Description:\n${desc}`, ac && `Acceptance criteria:\n${ac}`].filter(Boolean).join('\n\n')
-}
 
 // Every skill file the project has (the starter's three, or the ones a custom stack wrote).
 async function skillFilesIn(dir: string): Promise<string[]> {
@@ -527,7 +522,7 @@ async function readConfig(dir: string): Promise<ProjectConfig | null> {
 
 async function defaultBranchOf(dir: string): Promise<string> {
   try {
-    const r = await sh('git symbolic-ref --short refs/remotes/origin/HEAD', { cwd: dir })
+    const r = await run('git', [...GIT_SAFETY, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], { cwd: dir, env: gitEnv() })
     return r.stdout.trim().replace(/^origin\//, '') || 'main'
   } catch {
     return 'main'

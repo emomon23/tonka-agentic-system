@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { Logger } from 'pino'
 import { changeTags, hasTag, type Story, type Tracker } from '../tracker/types.js'
+import { describeStory } from './untrusted.js'
 import { escapeHtml } from '../util/html.js'
 import { agentEnv, pathAllowed, type AgentRunner, type AgentRunResult } from '../agents/run.js'
 import { stripHtml } from '../bootstrap/index.js'
@@ -79,6 +80,9 @@ export interface StoryState {
   // how many steps were done at the last one (progress since then resets the count).
   transientWaits?: number
   transientAtStep?: number
+  // Why this story opens a pull request although the project merges automatically
+  // (it changed files that control how stories are checked or built).
+  reviewReason?: string
 }
 
 export class StoryBlocked extends Error {}
@@ -175,12 +179,6 @@ export function ownersOf(output: string, tiers: StoryTier[], cwd: string): Story
   return tiers.filter((t) => [...files].some((f) => pathAllowed(cwd, f, t.paths)))
 }
 
-function describeStory(wi: Story): string {
-  const title = wi.title
-  const desc = stripHtml(wi.description)
-  const ac = stripHtml(wi.acceptance)
-  return [`Story #${wi.id}: ${title}`, desc && `Description:\n${desc}`, ac && `Acceptance criteria:\n${ac}`].filter(Boolean).join('\n\n')
-}
 
 const skillPaths = (dir: string, names: string[]) => names.map((n) => join(dir, '.agents', 'skills', `${n}.md`))
 
@@ -298,10 +296,17 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
       })
       mark('prepare')
     }
-    if (!existsSync(join(wt, PROJECT_CONFIG_PATH))) {
+    // The project's settings (budget, merge mode, test commands) come from the base branch,
+    // never from the story's worktree: agents can write there.
+    const configText = deps.git.readAtRef
+      ? await deps.git.readAtRef(repoDir, `origin/${base}`, PROJECT_CONFIG_PATH)
+      : existsSync(join(wt, PROJECT_CONFIG_PATH))
+        ? await readFile(join(wt, PROJECT_CONFIG_PATH), 'utf8')
+        : null
+    if (configText === null) {
       throw new StoryBlocked(`${PROJECT_CONFIG_PATH} is not on ${base} yet. Merge the onboarding pull request first.`)
     }
-    config = parseProjectConfig(await readFile(join(wt, PROJECT_CONFIG_PATH), 'utf8'))
+    config = parseProjectConfig(configText)
     const pdb = await withLock(`db:${req.project.slug}`, () => deps.ensureDb(req.project.slug))
     const env: Record<string, string> = pdb ? { DATABASE_URL: pdb.databaseUrl, TEST_DATABASE_URL: pdb.testDatabaseUrl } : {}
     if (deps.toolchain) {
@@ -553,6 +558,23 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
       await commit('POST AGENT SUMMARY')
       mark('history')
     }
+    // A story that changed the project's settings, CI or deploy files never merges by
+    // itself: a person reviews it. (The checks above ran with the base branch's settings.)
+    if (config.merge.mode === 'auto' || req.project.repo_mode === 'local') {
+      if (!state.reviewReason && deps.git.diffFiles) {
+        const touched = (await deps.git.diffFiles(wt, base)).filter(isProtectedPath)
+        if (touched.length) {
+          state.reviewReason = `it changes ${touched.slice(0, 8).join(', ')}${touched.length > 8 ? ', …' : ''} (project settings, CI or deploy files)`
+          save()
+        }
+      }
+      if (state.reviewReason) {
+        if (req.project.repo_mode === 'local') {
+          throw new StoryBlocked(`not merged automatically: ${state.reviewReason}. Review the story branch ${branch} and merge it by hand.`)
+        }
+        config = { ...config, merge: { ...config.merge, mode: 'pr' } }
+      }
+    }
     // A project with no GitHub repo has nowhere to open a pull request: it always merges.
     const autoMerge = config.merge.mode === 'auto' || req.project.repo_mode === 'local'
     if (!autoMerge && !isDone('push')) {
@@ -626,7 +648,7 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
         base,
         head: branch,
         title: `Story #${wi.id}: ${title}`,
-        body: `Built by ${brand.product}. Contract: \`${contractPath}\`. Summary: \`docs/history/story-${wi.id}.md\`.\n\nAll checks passed in the agents' run (${state.fixRounds} fix rounds, $${state.costUsd.toFixed(2)}).`,
+        body: `Built by ${brand.product}. Contract: \`${contractPath}\`. Summary: \`docs/history/story-${wi.id}.md\`.\n\nAll checks passed in the agents' run (${state.fixRounds} fix rounds, $${state.costUsd.toFixed(2)}).${state.reviewReason ? `\n\n**Needs review before merging:** ${state.reviewReason}.` : ''}`,
       }))
       mark('pr')
     }
@@ -1028,6 +1050,21 @@ async function verify(config: ProjectConfig, dir: string, extraEnv: Record<strin
   }
   return null
 }
+
+// Files that decide how a story is checked, built or deployed. An agent changing them
+// could make failing work look green, so such a story always waits for a person.
+const PROTECTED = [
+  /^\.agents\//,
+  /^\.github\//,
+  /^\.gitlab-ci\.ya?ml$/,
+  /^\.gitlab\//,
+  /^azure-pipelines[^/]*\.ya?ml$/,
+  /^\.azure-pipelines\//,
+  /^\.azuredevops\//,
+  /^deploy\//,
+  /^\.gitmodules$/,
+]
+export const isProtectedPath = (f: string) => PROTECTED.some((r) => r.test(f.replace(/^\.\//, '')))
 
 function historyMarkdown(wi: Story, config: ProjectConfig, s: StoryState): string {
   const date = new Date().toISOString().slice(0, 10)

@@ -41,6 +41,9 @@ export interface Answers {
   deploy: (typeof DEPLOYS)[number]
   stacks: string[]
   budgetUsd: number
+  // Existing tracker projects (slugs) the agents may work on. Projects created through the
+  // Claude connector are always allowed; '*' = every project (not recommended).
+  liveProjects?: string[]
   // team worker
   teamServerUrl?: string
   workerName?: string
@@ -101,6 +104,7 @@ export const QUESTIONS: Question[] = [
   { key: 'deploy', flag: 'deploy', text: 'When main changes: staging = deploy to staging (promote to production by hand), none', choices: DEPLOYS },
   { key: 'stacks', flag: 'stacks', text: `Tech stacks your projects use, comma-separated (${STACKS.join(', ')}, or others)`, list: true },
   { key: 'budgetUsd', flag: 'budget', text: 'Spending limit per story, in USD', number: true },
+  { key: 'liveProjects', flag: 'live-projects', text: 'Existing projects the agents may work on (comma-separated project slugs; empty = only projects you create through Claude; * = all)', list: true, when: notWorker },
 ]
 
 export const applicable = (a: Partial<Answers>) => QUESTIONS.filter((q) => !q.when || q.when(a))
@@ -184,7 +188,7 @@ export function secretsFor(a: Answers): SecretSpec[] {
       name: 'GITHUB_TOKEN',
       label: 'GitHub token',
       page: 'https://github.com/settings/personal-access-tokens/new',
-      scopes: `Fine-grained, resource owner ${a.githubOwner ?? 'you'}, all repositories: Contents, Pull requests, Workflows${a.tracker === 'github-issues' ? ', Issues' : ''} (read and write), Administration (read and write, to create repos). Or leave empty and the installer uses \`gh auth token\`.`,
+      scopes: `Fine-grained, resource owner ${a.githubOwner ?? 'you'}, all repositories: Contents, Pull requests, Workflows${a.tracker === 'github-issues' ? ', Issues' : ''} (read and write), Administration (read and write; only needed to create and delete repos, leave it off if you create repos yourself). Use a fine-grained token limited to the repos the agents should touch; the installer does not reuse \`gh auth token\` unless AGENTIC_USE_GH_TOKEN=1.`,
     })
   }
   if (a.codeHost === 'gitlab') {
@@ -268,8 +272,12 @@ export function envFor(a: Answers, secrets: Record<string, string>, existing: Re
     NEW_PROJECT_STAGING: a.deploy === 'staging' ? 'true' : 'false',
     NEW_PROJECT_TRIGGERS: TRIGGER_JSON(a),
     DRY_RUN: 'false',
-    LIVE_PROJECTS: '*',
+    // Nothing is live by default: only the projects named here, plus those created through
+    // the Claude connector (MCP_PROJECTS_LIVE).
+    LIVE_PROJECTS: (a.liveProjects ?? []).join(','),
     COMPOSE_PROFILES: a.role !== 'worker' && a.tunnel !== 'none' ? a.tunnel : '',
+    // Cloudflare's client-IP header is trustworthy only behind the Cloudflare tunnel.
+    TRUST_CF_HEADER: a.role !== 'worker' && a.tunnel === 'cloudflared' ? '1' : '0',
   }
   if (a.ownerEmail) e.OWNER_EMAIL = e.ADO_ASSIGNEE = a.ownerEmail
   if (a.publicUrl) e.PUBLIC_BASE_URL = a.publicUrl
@@ -393,10 +401,13 @@ Docs: https://github.com/emomon23/tonka-agentic-system/blob/main/agents/README.m
 `
 
 // .env values only an install folder needs: the image version and its own Postgres.
-export function installEnv(version: string, existing: Record<string, string>): Record<string, string> {
+export function installEnv(version: string, existing: Record<string, string>, digests: { engine?: string; hostRunner?: string } = {}): Record<string, string> {
   const pw = existing.PG_ADMIN_PASSWORD || randomBytes(24).toString('base64url')
   return {
     ENGINE_VERSION: version,
+    // Image digests of this release (empty = by tag only).
+    ENGINE_DIGEST: digests.engine ?? '',
+    HOST_RUNNER_DIGEST: digests.hostRunner ?? '',
     PG_ADMIN_PASSWORD: pw,
     PROVISION_DATABASE_URL: `postgres://postgres:${pw}@postgres:5432/postgres`,
     PROJECT_DB_HOST: 'postgres:5432',

@@ -106,6 +106,8 @@ const schema = z.object({
   // Phase 5: the Claude connector at <PUBLIC_BASE_URL>/claude.
   PUBLIC_BASE_URL: z.string().url().default('http://localhost:3000'),
   // The owner's password sign-in (scripts/hash-password.ts or the installer writes it).
+  // Extra hosts connector OAuth clients may redirect to (comma-separated), besides claude.ai / claude.com.
+  CONNECTOR_REDIRECT_HOSTS: z.string().optional(),
   OWNER_PASSWORD_HASH: z.string().regex(/^scrypt[$][0-9]+[$][A-Za-z0-9_-]+[$][A-Za-z0-9_-]+$/).optional(),
   // Defaults for projects set up from now on (the installer writes them).
   NEW_PROJECT_MERGE: z.enum(['auto', 'pr']).optional(),
