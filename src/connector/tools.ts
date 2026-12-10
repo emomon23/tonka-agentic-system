@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto'
-import { changeTags, type Story, type Tracker, type TrackerProject } from '../tracker/types.js'
+import { changeTags, TrackerError, type Story, type Tracker, type TrackerProject } from '../tracker/types.js'
 import { escapeHtml } from '../util/html.js'
 import { stripHtml } from '../bootstrap/index.js'
 import { TAGS } from '../orchestrator/state.js'
+import type { JiraSpaces, SpaceMarker, SpaceRef } from '../tracker/jira/spaces.js'
 import {
   describeTriggers,
   effectiveTriggers,
@@ -28,11 +29,25 @@ import { brand } from '../brand.js'
 
 export class ToolError extends Error {}
 
+// create_project on Jira: the space to use (null = the engine creates it, Jira admin token),
+// its marker, and whether the token can register webhooks.
+interface JiraPlan {
+  space: SpaceRef | null
+  marker: SpaceMarker | null
+  jiraAdmin: boolean
+}
+
 export interface ConnectorDeps {
   store: ConnectorStore
   // Tells the owner something needs them (e.g. a client story waiting for approval).
   notify?: (subject: string, text: string) => Promise<void>
   ado: Tracker
+  // Set when new projects go to Jira: create_project checks and adopts Jira spaces, and
+  // hands space work it can't do (no Jira admin) to the calling Claude (playbook jira-space).
+  jira?: JiraSpaces
+  // A repo's description by name (null = no such repo): an existing repo the agents made
+  // earlier (e.g. a create_project that stopped part way) is reused, not duplicated.
+  repoDescription?: (name: string) => Promise<string | null>
   createRepo: (name: string, description: string) => Promise<string> // returns the https URL
   repoUrlFor?: (name: string) => string // the URL a new repo would get (for summaries)
   unregister: (adoProjectId: string) => void
@@ -71,7 +86,7 @@ export interface AgentControls {
   setPaused(adoProjectId: string, paused: boolean): void
   isAllPaused(): boolean
   setAllPaused(paused: boolean): void
-  project(adoProjectId: string): { slug: string; status: string } | undefined
+  project(adoProjectId: string): { slug: string; status: string; bootstrapStoryId?: number | null; lastError?: string | null } | undefined
   stories(adoProjectId: string): { workItemId: number; status: string; costUsd: number; updatedAt: number }[]
   // Per-project triggers (JSON, null = default). setTriggers returns false for a project
   // the agents haven't set up yet.
@@ -158,6 +173,11 @@ export class ConnectorTools {
     return `You are ${u.email} (${u.role}) on ${brand.product}. Projects: ${mine.map((p) => p.name).join(', ') || 'none yet'}.`
   }
 
+  // New projects go to Jira (tool descriptions say "Jira space").
+  get onJira(): boolean {
+    return !!this.d.jira
+  }
+
   async listProjects(email: string): Promise<string> {
     const u = this.user(email)
     const { mine } = await this.visibleProjects(u)
@@ -174,7 +194,13 @@ export class ConnectorTools {
       hosting?: string
       owner?: string
       createRepo?: boolean
-      tracker?: 'ado' | 'gdrive'
+      tracker?: 'ado' | 'gdrive' | 'jira'
+      // Jira: adopt this existing space (its key), e.g. one made in the browser.
+      jiraSpaceKey?: string
+      // Jira: yes, turn this existing space (made outside the agents) into an agents' project.
+      convert?: boolean
+      // Rerun the project's setup after it failed.
+      retry?: boolean
       // Demo playbook (playbooks/demo.md): a throw-away project that delete_demo_project removes completely.
       demo?: boolean
       architectTrigger?: ArchitectOn
@@ -209,11 +235,24 @@ export class ConnectorTools {
     // A create_project by this user that stopped part way is finished, not refused.
     const earlier = this.d.store.creation(name)
     const resuming = earlier && earlier.email === u.email ? earlier : undefined
-    const existing = (await this.d.ado.listProjects()).find((p) => p.name.toLowerCase() === name.toLowerCase() || slugify(p.name) === slug)
+    // Jira: work out where this project stands from Jira and the engine (any user can finish
+    // it); stop with what the caller must do in Jira when the engine can't do it itself.
+    const jira = a.tracker === 'gdrive' || a.tracker === 'ado' ? undefined : this.d.jira
+    if (a.tracker === 'jira' && !jira) throw new ToolError('New projects on this install do not use Jira (TRACKER is not jira).')
+    let plan: JiraPlan | null = null
+    if (jira) {
+      const r = await this.jiraPlan(jira, name, slug, a, earlier)
+      if (typeof r === 'string') {
+        this.d.store.audit(u.email, 'create_project', name, r.split('\n')[0]!.slice(0, 200))
+        return r
+      }
+      plan = r
+    }
+    const existing = plan ? undefined : (await this.d.ado.listProjects()).find((p) => p.name.toLowerCase() === name.toLowerCase() || slugify(p.name) === slug)
     if (existing && !(resuming && (!resuming.projectId || resuming.projectId === existing.id))) {
       throw new ToolError(`A project named "${existing.name}" already exists. Use a different name.`)
     }
-    if (!resuming && a.tracker !== 'gdrive' && this.d.deletedProjects) {
+    if (!resuming && !plan && a.tracker !== 'gdrive' && this.d.deletedProjects) {
       const sameName = (p: { name: string }) => p.name.toLowerCase() === name.toLowerCase() || slugify(p.name) === slug
       const binned = (await this.d.deletedProjects().catch(() => [])).find(sameName)
       if (binned) {
@@ -238,7 +277,7 @@ export class ConnectorTools {
         description: a.description.trim(),
         stack: a.stack?.trim() || null,
         createRepo: withRepo,
-        tracker: drive ? 'gdrive' : 'ado',
+        tracker: drive ? 'gdrive' : plan ? 'jira' : 'ado',
         triggers,
         logo: !!a.logo,
         colors: a.colors?.trim() || null,
@@ -253,7 +292,7 @@ export class ConnectorTools {
           `- What it does: ${details.description}`,
           `- Stack: ${details.stack ?? 'React web app, Node middle tier, Postgres (the default)'}`,
           `- Code repo: ${withRepo ? `yes, ${this.d.repoUrlFor?.(slug) ?? `github.com/${this.d.cfg.githubOwner ?? '<owner>'}/${slug}`}` : 'no'}`,
-          `- Stories in: ${drive ? 'Google Drive' : 'Azure DevOps'}`,
+          `- Stories in: ${drive ? 'Google Drive' : plan ? `Jira${plan.space ? ` (space ${plan.space.key})` : ''}` : 'Azure DevOps'}`,
           `- Triggers: ${describeTriggers(triggers ?? effectiveTriggers(null))}`,
           `- Logo: ${details.logo ? 'yes, the agents design one' : 'no'}; colors: ${details.colors ?? 'not specified'}`,
           `- Address: https://${slug}.${this.d.cfg.appsDomain}`,
@@ -268,13 +307,13 @@ export class ConnectorTools {
       }
     }
     // Each step is recorded as it completes, so a failure part way can be finished later.
-    const c: Creation = resuming ?? { email: u.email, at: Date.now() }
+    const c: Creation = resuming ?? (plan && earlier?.projectId && earlier.projectId === plan.space?.id ? earlier : { email: u.email, at: Date.now() })
     const save = () => this.d.store.saveCreation(name, c)
     save()
     const stopped = (e: unknown, project?: TrackerProject): ToolError => {
       const made = [
         c.repoUrl ? `GitHub repo ${c.repoUrl}` : '',
-        project ? `${drive ? 'Google Drive folder' : 'project'} "${project.name}"` : '',
+        project ? `${drive ? 'Google Drive folder' : plan ? 'Jira space' : 'project'} "${project.name}"` : '',
         c.storyId ? `story #${c.storyId}` : '',
       ].filter(Boolean)
       return new ToolError(
@@ -284,21 +323,45 @@ export class ConnectorTools {
       )
     }
 
-    let repoUrl: string | null
-    if (c.repoUrl !== undefined) repoUrl = c.repoUrl
-    else {
+    const projDesc = `${a.demo ? '[DEMO] ' : ''}${a.description}`.slice(0, 500)
+    let jiraSpace: SpaceRef | null = null
+    let marker: SpaceMarker | null = null
+    const remark = async (m: Partial<SpaceMarker>) => {
+      marker = { ...(marker ?? { engine: this.d.cfg.publicBaseUrl, slug, at: new Date().toISOString() }), ...m }
+      await jira!.mark(jiraSpace!.key, marker)
+    }
+    if (plan) {
       try {
-        repoUrl = withRepo ? await this.d.createRepo(slug, `${name}, built by ${brand.product}`) : null
+        jiraSpace = plan.space ?? (await jira!.create(name, projDesc))
+        marker = plan.marker
+        if (!marker) await remark({})
+        if (!plan.space) {
+          // Made by the engine (Jira admin token): still check Labels before going on.
+          const chk = await jira!.check(jiraSpace.key)
+          if (chk.missingLabels.length) return this.needsLabels(chk.space, chk.teamManaged, chk.missingLabels)
+        }
       } catch (e) {
         throw stopped(e)
+      }
+      c.projectId = jiraSpace.id
+      save()
+    }
+    let repoUrl: string | null
+    if (c.repoUrl !== undefined) repoUrl = c.repoUrl
+    else if (marker && (marker as SpaceMarker).repoUrl !== undefined) repoUrl = (marker as SpaceMarker).repoUrl ?? null
+    else {
+      try {
+        repoUrl = withRepo ? await this.repoFor(slug, name, !!plan) : null
+      } catch (e) {
+        throw e instanceof ToolError ? e : stopped(e, jiraSpace ?? undefined)
       }
       c.repoUrl = repoUrl
       save()
     }
-    const projDesc = `${a.demo ? '[DEMO] ' : ''}${a.description}`.slice(0, 500)
+    if (plan && (marker as SpaceMarker | null)?.repoUrl !== repoUrl) await remark({ repoUrl }).catch(() => undefined)
     let project: TrackerProject
     try {
-      project = existing ?? (drive ? await this.d.gdrive!.createProject(name, projDesc) : await this.d.ado.createProject(name, projDesc))
+      project = jiraSpace ?? existing ?? (drive ? await this.d.gdrive!.createProject(name, projDesc) : await this.d.ado.createProject(name, projDesc))
     } catch (e) {
       throw stopped(e)
     }
@@ -310,7 +373,9 @@ export class ConnectorTools {
     const native = project.id.startsWith('jira:') ? 'Jira' : project.id.startsWith('gh:') ? 'GitHub Issues' : null
     let hookNote = ''
     let hookError: string | null = null
-    if (!drive) {
+    if (plan && !plan.jiraAdmin) {
+      hookNote = ' (polling every 60s: webhooks need a Jira admin)'
+    } else if (!drive) {
       try {
         await this.ensureWebhooks(project.id, !native)
       } catch (e) {
@@ -341,7 +406,8 @@ export class ConnectorTools {
       `<p><b>Project owner:</b> ${escapeHtml(owner)}</p>`,
       `<p><i>Requested by ${escapeHtml(u.email)} via Claude.</i></p>`,
     ].join('')
-    let story = c.storyId
+    let story = c.storyId ?? (marker as SpaceMarker | null)?.storyId
+    if (story && plan && !c.storyId && !(await this.d.ado.getStory(story).catch(() => null))) story = undefined
     if (!story) {
       try {
         story = await this.createStoryIn(project.name, `Initialize ${name}`, desc, undefined, [...(withRepo ? [] : [NO_REPO_TAG]), ...(a.demo ? [DEMO_TAG] : [])])
@@ -351,6 +417,7 @@ export class ConnectorTools {
       c.storyId = story
       save()
     }
+    if (plan && (marker as SpaceMarker | null)?.storyId !== story) await remark({ storyId: story }).catch(() => undefined)
     // Queue the first story now rather than wait for its webhook.
     let kickNote = ''
     if (this.d.kickoff) {
@@ -382,7 +449,7 @@ export class ConnectorTools {
       drive
         ? `- Google Drive folder "${project.name}"; each story is a Google Doc in it`
         : native
-          ? `- ${native} project "${project.name}"${hookNote || ` with webhooks to ${brand.product}`}`
+          ? `- ${native === 'Jira' ? 'Jira space' : `${native} project`} "${project.name}"${jiraSpace ? ` (${jiraSpace.key})` : ''}${hookNote || ` with webhooks to ${brand.product}`}`
           : `- Azure DevOps project "${project.name}"${hookLines.length ? '' : ` with webhooks to ${brand.product}`}`,
       ...hookLines,
       repoUrl ? `- Private GitHub repo ${repoUrl}` : '- No GitHub repo (local git only on the agents box; ask for create_repo when you want one)',
@@ -407,8 +474,16 @@ export class ConnectorTools {
     const p = pick.project
     const creator = this.d.store.creatorOf(p.id)
     if (u.role !== 'owner' && creator !== u.email) throw new ToolError('Only the project creator or the owner can delete a project.')
+    const isJira = p.id.startsWith('jira:') && !!this.d.jira
     if (!confirm) {
       const token = this.d.store.createConfirmation(u.email, 'delete_project', p.id)
+      if (isJira) {
+        return (
+          `This will delete the Jira space "${p.name}" (its stories; Jira keeps it in the trash for 60 days) and remove it from ${brand.product}. ` +
+          `If the agents' Jira account cannot delete spaces, the space is only removed from ${brand.product} and a space admin moves it to the trash. ` +
+          `The GitHub repo and databases are NOT deleted. To confirm, call delete_project again with confirm="${token}" (valid for 10 minutes).`
+        )
+      }
       return (
         `This will delete the Azure DevOps project "${p.name}" (its boards and stories; Azure DevOps keeps it restorable for 28 days) ` +
         `and remove it from ${brand.product}. The GitHub repo and databases are NOT deleted. ` +
@@ -416,6 +491,23 @@ export class ConnectorTools {
       )
     }
     if (!this.d.store.useConfirmation(confirm, u.email, 'delete_project', p.id)) throw new ToolError('That confirmation is invalid or expired. Call delete_project again without confirm.')
+    if (isJira) {
+      const space = await this.d.jira!.find(p.id)
+      let deleted = true
+      try {
+        await this.d.ado.deleteProject(p.id)
+      } catch (e) {
+        if (!(e instanceof TrackerError) || (e.status !== 403 && e.status !== 401)) throw e
+        deleted = false
+        if (space) await this.d.jira!.unmark(space.key).catch(() => undefined)
+      }
+      this.d.unregister(p.id)
+      this.d.store.forgetProject(p.id)
+      this.d.store.audit(u.email, 'delete_project', p.name, deleted ? 'deleted' : 'removed from the agents; Jira space kept (no permission)')
+      return deleted
+        ? `Deleted the Jira space "${p.name}" (it stays in Jira's trash for 60 days). The GitHub repo and databases were kept.`
+        : `Removed "${p.name}" from ${brand.product}. The agents' Jira account may not delete Jira spaces, so the space itself is still there: a space admin can move it to the trash (Space settings > Move to trash); only a Jira admin can empty the trash, and Jira deletes trashed spaces after 60 days. The GitHub repo and databases were kept.`
+    }
     await this.d.ado.deleteProject(p.id)
     this.d.unregister(p.id)
     this.d.store.forgetProject(p.id)
@@ -951,6 +1043,127 @@ export class ConnectorTools {
 
   // Registers the work item webhooks a project lacks (both when they cannot be listed),
   // retrying Azure DevOps' passing errors. Returns the events it added.
+  // ---- Jira spaces (create_project on Jira) ----------------------------------------
+  // Where a Jira project stands, from Jira and the engine. A string = stop and return it to
+  // the caller (what to do in Jira, or the project's state); a plan = go on and create.
+  private async jiraPlan(
+    jira: JiraSpaces,
+    name: string,
+    slug: string,
+    a: { jiraSpaceKey?: string; convert?: boolean; retry?: boolean },
+    earlier?: Creation,
+  ): Promise<string | JiraPlan> {
+    const acct = await jira.account()
+    const who = `${acct.name} (${acct.email})`
+    const key = a.jiraSpaceKey?.trim()
+    const space = key ? await jira.find(key) : await jira.find(name)
+    if (!space) {
+      if (key) return this.needsTokenAdmin(key, who, `The agents' Jira account ${who} cannot see a space with key ${key}.`)
+      if (await jira.isJiraAdmin()) return { space: null, marker: null, jiraAdmin: true }
+      const suggested = await jira.suggestKey(name)
+      if (!earlier?.projectId) this.d.store.saveCreation(name, { ...(earlier ?? { email: '', at: Date.now() }), awaitingSpace: true })
+      return [
+        'NEEDS_JIRA_SPACE: nothing was created yet.',
+        `The Jira space "${name}" does not exist, and the agents' Jira account cannot create spaces (that needs a Jira admin).`,
+        'Follow get_playbook("jira-space") to create it in the browser with Claude in Chrome:',
+        `- Name: exactly "${name}"`,
+        `- Key: ${suggested} (suggested; use the key Jira shows if it differs)`,
+        '- Template: Kanban, team-managed',
+        `- Add the agents' Jira account ${who} to the space as an Administrator`,
+        `If Jira says the name is already taken, the space exists but ${who} cannot see it: add ${who} to that space as an Administrator instead.`,
+        `Then call create_project again with exactly the same arguments plus jiraSpaceKey="<the space key>".`,
+      ].join('\n')
+    }
+    if (space.name.toLowerCase() !== name.toLowerCase()) {
+      return `Jira space ${space.key} is named "${space.name}", not "${name}". Nothing was changed. Call create_project with name "${space.name}" to use that space, or pick the right key.`
+    }
+    let chk = await jira.check(space.key)
+    const reg = this.d.controls.project(space.id)
+    const engine = this.d.cfg.publicBaseUrl
+    if (chk.marker && chk.marker.engine !== engine && !reg) {
+      return `Jira space "${space.name}" (${space.key}) is marked as set up by another agentic system (${chk.marker.engine}). Nothing was changed. Use a different name, or remove it from that system first.`
+    }
+    const ours = !!chk.marker || !!reg || (!!earlier?.projectId && earlier.projectId === space.id) || (!!earlier?.awaitingSpace && !earlier.projectId)
+    if (!ours && !a.convert) {
+      return [
+        'NEEDS_CONVERSION: nothing was changed.',
+        `The Jira space "${space.name}" (${space.key}) already exists and appears to have been set up outside of ${brand.product}.`,
+        'Ask the user: "Should this space be converted to an agentic project? The agents will then work its stories tagged autobuild."',
+        `If they say yes, call create_project again with exactly the same arguments plus jiraSpaceKey="${space.key}" and convert=true. If not, use a different project name.`,
+      ].join('\n')
+    }
+    if (!chk.tokenAdmin) {
+      if (await jira.makeTokenAdmin(space.key)) chk = await jira.check(space.key)
+      if (!chk.tokenAdmin) return this.needsTokenAdmin(space.key, who, `The agents' Jira account ${who} is not an Administrator of the space "${space.name}" (${space.key}).`)
+    }
+    if (chk.missingLabels.length) return this.needsLabels(chk.space, chk.teamManaged, chk.missingLabels)
+    // Projects set up before spaces were marked: mark them now.
+    if (reg && !chk.marker) await jira.mark(space.key, { engine, slug: reg.slug, at: new Date().toISOString() }).catch(() => undefined)
+    if (reg) {
+      const sid = reg.bootstrapStoryId ?? null
+      if (reg.status === 'active') return `EXISTS_READY: ${space.name} already exists and is ready for development (Jira space ${space.key}). Add stories with create_story.`
+      if (reg.status === 'failed') {
+        if (!a.retry || !sid) {
+          return [
+            `BOOTSTRAP_FAILED: setting up ${space.name} failed${sid ? ` (story #${sid})` : ''}.`,
+            `Error: ${(reg.lastError ?? 'unknown').slice(0, 400)}`,
+            'Tell the user, then ask them to type "retry" when they are ready (after fixing the cause if it needs them).',
+            'On "retry", call create_project again with exactly the same arguments plus retry=true.',
+          ].join('\n')
+        }
+        await changeTags(this.d.ado, sid, ['autobuild'], [TAGS.stop, TAGS.blocked, TAGS.needsInfo])
+        await this.d.kickoff?.(space.id, sid).catch(() => undefined)
+        return `Retrying the setup of ${space.name}: story #${sid} is queued for the agents again. Check progress with project_status.`
+      }
+      const st = sid ? await this.d.ado.getStory(sid).catch(() => null) : null
+      return `IN_PROGRESS: ${space.name} is being set up by the agents${sid ? ` (story #${sid}${st ? `: ${agentStatus(st.tags)}` : ''})` : ''}. Check progress with project_status.`
+    }
+    // Created, waiting for the agents to pick up its first story.
+    const first = chk.marker?.storyId
+    if (first && (await this.d.ado.getStory(first).catch(() => null))) {
+      await this.d.kickoff?.(space.id, first).catch(() => undefined)
+      return `IN_PROGRESS: ${space.name} is created (Jira space ${space.key}); story #${first} is queued for the agents to set it up. Check progress with project_status.`
+    }
+    return { space, marker: chk.marker, jiraAdmin: await jira.isJiraAdmin() }
+  }
+
+  private needsTokenAdmin(key: string, who: string, why: string): string {
+    return [
+      'NEEDS_TOKEN_ADMIN: nothing was changed.',
+      why,
+      'The agents need it as a space Administrator to create stories and set their labels.',
+      `Follow get_playbook("jira-space") (step "Add the agents' account"): in space ${key}, Space settings > Access > Add people: ${who}, role Administrator.`,
+      'Then call create_project again with exactly the same arguments.',
+    ].join('\n')
+  }
+
+  private needsLabels(space: SpaceRef, teamManaged: boolean, types: string[]): string {
+    return [
+      `NEEDS_LABELS: the space "${space.name}" (${space.key}) has no Labels field on: ${types.join(', ')}.`,
+      'The agents start on stories tagged autobuild, and tags are Jira labels, so these work types must have Labels.',
+      'Ask the user whether to fix it now. If yes:',
+      teamManaged
+        ? `- Follow get_playbook("jira-space") (step "Labels"): in space ${space.key}, Space settings > Work types > each of ${types.join(', ')} > drag Labels into the fields > Save.`
+        : `- This is a company-managed space: a Jira admin must add the Labels field to the Create and Edit screens of ${types.join(', ')} for space ${space.key}.`,
+      'Then call create_project again with exactly the same arguments.',
+    ].join('\n')
+  }
+
+  // The repo for a new project: an existing one with this name is reused when the agents
+  // made it (an earlier create_project that stopped part way), otherwise refused.
+  private async repoFor(slug: string, name: string, reuse: boolean): Promise<string> {
+    const desc = `${name}, built by ${brand.product}`
+    if (reuse && this.d.repoDescription) {
+      const found = await this.d.repoDescription(slug)
+      if (found !== null) {
+        const url = this.d.repoUrlFor?.(slug) ?? slug
+        if (found.includes(`built by ${brand.product}`)) return url
+        throw new ToolError(`A repo ${url} already exists and was not made by ${brand.product}. Nothing more was created; use a different project name or remove that repo.`)
+      }
+    }
+    return this.d.createRepo(slug, desc)
+  }
+
   private async ensureWebhooks(projectId: string, canList: boolean): Promise<string[]> {
     const url = `${this.d.cfg.publicBaseUrl}/webhook`
     const have = canList && this.d.webhooks ? await this.retry(() => this.d.webhooks!.list(projectId)).catch(() => []) : []

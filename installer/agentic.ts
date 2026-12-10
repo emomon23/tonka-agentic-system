@@ -330,10 +330,10 @@ async function verify(dir: string, a?: Answers, write = false): Promise<void> {
   if (healthy && env.ADMIN_TOKEN) {
     try {
       const r = await fetch(`${local}/api/setup/check${write ? '?write=1' : ''}`, { headers: { Authorization: `Bearer ${env.ADMIN_TOKEN}` }, signal: AbortSignal.timeout(60_000) })
-      const j = (await r.json()) as { checks?: { name: string; ok: boolean; detail: string }[] }
+      const j = (await r.json()) as { checks?: { name: string; ok: boolean; detail: string; warn?: boolean }[] }
       for (const c of j.checks ?? []) {
         if (!c.ok) bad++
-        say(`${c.name}: ${c.ok ? 'OK' : 'FAILED'}, ${c.detail}`)
+        say(`${c.name}: ${c.ok ? (c.warn ? 'WARNING' : 'OK') : 'FAILED'}, ${c.detail}`)
       }
     } catch (e) {
       say(`Engine self-check: could not run (${(e as Error).message})`)

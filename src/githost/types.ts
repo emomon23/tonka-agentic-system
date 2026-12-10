@@ -27,6 +27,8 @@ export interface GitHost {
   owns(repoUrl: string): boolean
   createRepo(name: string, description: string): Promise<string> // returns the repo URL
   repoExists(repoUrl: string): Promise<boolean>
+  // A repo's description, or null when it doesn't exist (optional; GitHub only for now).
+  repoDescription?(repoUrl: string): Promise<string | null>
   // null when the token's rights can't be read.
   canDeleteRepo(): Promise<boolean | null>
   deleteRepo(ownerAndName: string): Promise<void>

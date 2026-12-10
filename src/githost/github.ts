@@ -40,6 +40,15 @@ export function createGithubHost(opts: { token?: string; owner: string }): GitHo
       )
     },
 
+    async repoDescription(url) {
+      const repo = githubRepoOf(url)
+      if (!repo || !token) return null
+      return run('gh', ['repo', 'view', repo, '--json', 'description', '--jq', '.description'], env()).then(
+        (r) => r.stdout.trim(),
+        () => null,
+      )
+    },
+
     // Classic tokens list their scopes; null when they can't be read (e.g. fine-grained tokens).
     async canDeleteRepo() {
       try {

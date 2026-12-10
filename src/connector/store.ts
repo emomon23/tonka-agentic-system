@@ -118,6 +118,9 @@ export interface Creation {
   repoUrl?: string | null // set once the repo step ran (null = no repo wanted)
   projectId?: string
   storyId?: number
+  // Jira: create_project asked for this space to be made in the browser (NEEDS_JIRA_SPACE),
+  // so the space that then appears with this name is adopted without asking to convert it.
+  awaitingSpace?: boolean
 }
 const CREATION_TTL_MS = 7 * 24 * 3_600_000
 const creationKey = (name: string) => `creating:${name.trim().toLowerCase()}`

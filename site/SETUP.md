@@ -99,7 +99,7 @@ The installer prints a link like `http://127.0.0.1:PORT/?t=...`. **Ask the perso
 | Token | Where | Permissions |
 |---|---|---|
 | Azure DevOps PAT | `https://dev.azure.com/<org>/_usersSettings/tokens` | **This organization only.** Work Items: Read, write & manage; Project and Team: Read; Code: Read, write & manage (only for ADO Repos). Note the expiry date. |
-| Jira API token | https://id.atlassian.com/manage-profile/security/api-tokens | the account whose email they gave |
+| Jira API token | https://id.atlassian.com/manage-profile/security/api-tokens | the account whose email they gave. A normal user is fine: it must be an **Administrator of each space** the agents use (see "Jira spaces" below). Only a Jira admin account can also create spaces and webhooks itself. |
 | GitHub | https://github.com/settings/personal-access-tokens/new (fine-grained; limit it to the repos the agents should touch) | Contents, Pull requests, Workflows (and Issues for GitHub Issues): read and write. Administration: read and write only if the agents should create and delete repos. |
 | GitLab PAT | `<gitlab>/-/user_settings/personal_access_tokens` | `api`, `write_repository` |
 | Anthropic API key | https://console.anthropic.com/settings/keys | also set a monthly spend limit there |
@@ -108,7 +108,7 @@ The installer prints a link like `http://127.0.0.1:PORT/?t=...`. **Ask the perso
 | ngrok authtoken | https://dashboard.ngrok.com/get-started/your-authtoken | a reserved domain keeps the URL stable |
 | Owner password (optional) | — | 12+ characters; stored only as a hash. Lets the owner sign in without Google or Microsoft |
 
-Wait for the installer to finish. It writes `agentic.yaml` (the answers, no secrets) and `.env` (secrets, readable only by them), reports on the toolchains, starts the containers, and runs its checks: tokens, the engine's health, reading a story, adding and removing a label on a story that is not tagged `autobuild`, and reaching the code host.
+Wait for the installer to finish. It writes `agentic.yaml` (the answers, no secrets) and `.env` (secrets, readable only by them), reports on the toolchains, starts the containers, and runs its checks: tokens, the engine's health, reading a story, adding and removing a label on a story that is not tagged `autobuild` (only in a project the agents work on; skipped while there are none), and reaching the code host. A WARNING is not a failure: it names a project to fix (for example a Jira space without the Labels field).
 
 If a check fails, read the message to the person and help fix it; then run `node agentic.mjs verify`.
 
@@ -117,7 +117,7 @@ If a check fails, read the message to the person and help fix it; then run `node
 Register a webhook in the tracker pointing at the engine:
 
 - **Azure DevOps:** Project settings › Service hooks › Web Hooks, events *Work item created* and *Work item updated*, URL `<public url>/webhook`, header `X-Webhook-Secret: <WEBHOOK_SECRET from .env>`. Have the person copy the secret from `.env` themselves.
-- **Jira:** System › Webhooks, URL `<public url>/webhook/jira`, events *Issue created/updated*, secret = `WEBHOOK_SECRET`.
+- **Jira:** System › Webhooks, URL `<public url>/webhook/jira`, events *Issue created/updated*, secret = `WEBHOOK_SECRET`. This needs a Jira admin. Without one, keep polling: the agents find new stories within a minute.
 - **GitHub Issues:** repo or org Settings › Webhooks, URL `<public url>/webhook/github`, content type JSON, secret = `WEBHOOK_SECRET`, events *Issues*.
 
 ## 6. Connect Claude (optional, not for workers)
@@ -127,6 +127,24 @@ In Claude: Settings › Connectors › Add custom connector, URL `<public url>/c
 **What the public URL exposes, and how it's protected:** `/webhook*` (needs the webhook secret or a valid signature), `/claude` (OAuth 2.1 with PKCE; only email addresses the owner registered can sign in, and sign-in codes are sent only to Claude's own addresses or localhost), and the dashboard (same sign-in, session cookie). Everything else stays on the Docker network.
 
 **Who can steer the agents:** anyone who can write or edit a story tagged `autobuild` in an allowed project. The agents have a shell, but run as their own user: they can't read the engine's tokens, its database or project secrets, and they can write only the story they're working on. Stories that client accounts create, change or answer wait until the owner approves them (`approve_story` in Claude). Still, give tracker write access only to people you trust: story text steers what gets built.
+
+### Jira spaces
+
+Each project is a Jira space. When they ask Claude for a new project, `create_project` sets it up step by step:
+1. **The space.** If the agents' Jira account is a Jira admin, the engine creates the space. If not, nothing is created yet: Claude creates a team-managed Kanban space in their browser with **Claude in Chrome** (playbook `jira-space`), adds the agents' account as a space Administrator, and calls `create_project` again.
+2. **Then** the GitHub repo, the first story and the setup by the agents.
+
+Calling it again always picks up where it stopped, for any staff user. Other cases:
+- **A space that already exists but wasn't made by the agents:** Claude asks whether to convert it.
+- **A space without the Labels field:** the agents start on stories tagged `autobuild`, and in Jira tags are labels, so every Story, Task and Bug layout needs Labels. Claude adds Labels in a team-managed space. In a company-managed space, a Jira admin adds it to the screens.
+- **A space that's already set up:** Claude says it's ready for development, still being set up, or that setup failed (type "retry" to run it again).
+
+**Claude in Chrome:**
+- Install the extension from the Chrome Web Store, signed in with the same Claude account, and keep Chrome open.
+- In Claude Code, type `/chrome` (or start with `claude --chrome`). In Claude Desktop, turn on Chrome in Settings.
+- Allow the extension on the Atlassian site when it asks.
+
+Spaces the agents use carry a hidden marker (space property `tonka.agentic`). If the agents' Jira account can't delete a space, `delete_project` removes it only from the agents. A space admin can move the space to the trash, but only a Jira admin can empty it; Jira deletes trashed spaces after 60 days.
 
 ## 7. Try it
 

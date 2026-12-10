@@ -24,6 +24,7 @@ You are running the demo playbook. The presenter uses it on stage to show the ag
 4. **"Should I create a GitHub repo for it? And should the stories live in an Azure DevOps project, or in Google Drive?"**
    - The default is GitHub repo: yes; Azure DevOps.
    - Stories have to live somewhere: Azure DevOps or Google Drive. "Neither" isn't possible; explain briefly and ask again.
+   - **On a Jira install** (create_project's `tracker` defaults to `jira`), say "a Jira space" instead of "an Azure DevOps project", and use `tracker` `jira`.
 5. **"What should start the architect agent?"** The options:
    - when a story is set Active (the default),
    - when a new story is saved,
@@ -35,7 +36,7 @@ You are running the demo playbook. The presenter uses it on stage to show the ag
 8. When all seven answers are in, call **`create_project`** **without** `confirm`, with:
    - `name`, `description` (what it does, in their words),
    - `stack` (their answer, or leave it out for the default),
-   - `createRepo` (true/false), `tracker` (`ado` or `gdrive`),
+   - `createRepo` (true/false), `tracker` (`ado`, `gdrive`, or `jira` on a Jira install),
    - `architectTrigger` (`on-active` / `on-save` / `on-assignment`), `architectAssignee` (only for a particular person), `buildTrigger` (`after-architect` / `on-active`),
    - `logo` (true/false), `colors` (their words),
    - **`demo: true`** (always, in this playbook).
@@ -45,6 +46,7 @@ You are running the demo playbook. The presenter uses it on stage to show the ag
    - On a clear **yes**: call `create_project` again with **exactly the same values** plus `confirm` = the code.
    - If they change anything: call it again without `confirm` (a new summary and code), and read that back.
    - On no: stop; nothing was created.
+   - On a Jira install, if either call returns a NEEDS_* result (e.g. NEEDS_JIRA_SPACE), follow `get_playbook("jira-space")`. Then go back to this step: call `create_project` without `confirm` (with the `jiraSpaceKey` it asked for), read the new summary back, and confirm.
 10. Tell them the result in one or two sentences: the story number, that the agents are setting it up now, and the address it will have (`https://<slug>.<apps domain>`, as `create_project` reports it). Mention that the first build takes a few minutes, and that they can ask "what's the status of <name>?" at any time (`project_status`).
 
 ## Deleting a demo

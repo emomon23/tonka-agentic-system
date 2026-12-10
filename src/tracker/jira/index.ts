@@ -3,6 +3,7 @@ import { isExternalId, type RefStore } from '../refs.js'
 import type { RoutedTracker } from '../combine.js'
 import type { NewStory, StateKind, Story, StoryKind, StoryQuery, TrackerProject } from '../types.js'
 import type { JiraApi, JiraIssue, JiraProject } from './api.js'
+import { suggestSpaceKey } from './spaces.js'
 
 // Jira as the story tracker.
 // - A project is a Jira project; its engine id is 'jira:<project id>' and its name is the
@@ -243,10 +244,7 @@ export function createJiraTracker(opts: JiraTrackerOptions): JiraTracker {
       return p ? { id: pid(p), name: p.name } : null
     },
     async createProject(name, description) {
-      const taken = new Set((await loadProjects(true)).map((p) => p.key))
-      const stem = (name.toUpperCase().replace(/[^A-Z0-9 ]/g, '').split(/\s+/).filter(Boolean).map((w) => w[0]).join('') || 'P').replace(/^[0-9]+/, '') || 'P'
-      let key = (stem.length >= 2 ? stem : name.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4) || 'PRJ').slice(0, 10)
-      for (let i = 2; taken.has(key); i++) key = `${key.replace(/\d+$/, '').slice(0, 8)}${i}`
+      const key = suggestSpaceKey(name, new Set((await loadProjects(true)).map((p) => p.key)))
       const p = await api.createProject({ key, name, description, leadAccountId: await self() })
       projects = null
       return { id: pid(p), name: p.name }

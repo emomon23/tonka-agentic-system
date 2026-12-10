@@ -30,7 +30,10 @@ describe('playbooks', () => {
     expect(demo.body).toMatch(/call \*\*`create_project`\*\* \*\*without\*\* `confirm`/)
     expect(playbooksFor(all, 'owner').map((p) => p.name)).toContain('demo')
     expect(playbooksFor(all, 'admin').map((p) => p.name)).toContain('demo')
-    expect(playbooksFor(all, 'member')).toEqual([])
+    expect(playbooksFor(all, 'member').map((p) => p.name)).toEqual(['jira-space'])
+    expect(playbooksFor(all, 'client')).toEqual([])
+    const js = all.find((p) => p.name === 'jira-space')!
+    for (const s of ['Claude in Chrome', '/chrome', 'Team-managed', 'Administrator', 'Labels', 'jiraSpaceKey', 'Never work around it']) expect(js.body).toContain(s)
   })
   it('rejects a playbook without valid front matter, and skips it when loading', () => {
     expect(() => parsePlaybook('# no front matter')).toThrow(/front matter/)
@@ -92,9 +95,10 @@ describe('connector: demo projects', () => {
     const t = setup()
     expect(t.tools.listPlaybooks(OWNER)).toContain('demo: Build a demo project')
     expect(t.tools.getPlaybook(OWNER, 'demo')).toContain('Certainly <first name>')
-    expect(t.tools.availablePlaybooks(OWNER).map((p) => p.name)).toEqual(['demo'])
+    expect(t.tools.availablePlaybooks(OWNER).map((p) => p.name)).toEqual(['demo', 'jira-space'])
     t.tools.registerUser(OWNER, JOE)
-    expect(t.tools.listPlaybooks(JOE)).toContain('no playbooks')
+    // Members create projects too, so they get the Jira space playbook, not the demo one.
+    expect(t.tools.availablePlaybooks(JOE).map((p) => p.name)).toEqual(['jira-space'])
     expect(t.tools.getPlaybook(JOE, 'demo')).toContain('no playbook called')
   })
 

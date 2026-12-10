@@ -16,6 +16,7 @@ export function combineHosts(primary: GitHost, others: GitHost[], origin: (dir: 
     owns: (url) => all.some((h) => h.owns(url)),
     createRepo: (name, description) => primary.createRepo(name, description),
     repoExists: (url) => forUrl(url).repoExists(url),
+    repoDescription: async (url) => (await forUrl(url).repoDescription?.(url)) ?? null,
     canDeleteRepo: () => primary.canDeleteRepo(),
     deleteRepo: (ownerAndName) => primary.deleteRepo(ownerAndName),
     openPullRequest: async (dir, pr) => forUrl(await origin(dir)).openPullRequest(dir, pr),

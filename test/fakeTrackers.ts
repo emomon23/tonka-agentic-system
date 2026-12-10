@@ -1,4 +1,5 @@
 import type { GhIssue, GhRepo, GithubIssuesApi } from '../src/tracker/github/api.js'
+import { TrackerError } from '../src/tracker/types.js'
 import type { JiraApi, JiraIssue, JiraProject } from '../src/tracker/jira/api.js'
 
 // In-memory Jira: a To Do / In Progress / Done workflow, sub-tasks, Blocks links, and
@@ -9,6 +10,23 @@ export function fakeJira() {
   const comments: { key: string; body: string }[] = []
   const queries: string[] = []
   const hooks: unknown[] = []
+  // Space administration: whether the token is a Jira admin, which spaces it can see and
+  // administer, which work types lack Labels, space properties and role members.
+  const access = {
+    admin: true,
+    hidden: new Set<string>(), // space keys the token can't see
+    notAdmin: new Set<string>(), // space keys where the token isn't a space admin
+    noLabels: new Map<string, string[]>(), // space key -> work type names without Labels
+    style: new Map<string, string>(), // space key -> 'next-gen' | 'classic' (default next-gen)
+    roleApi: true, // false: adding to a role is refused (token not admin there)
+  }
+  const props = new Map<string, unknown>() // `${key}/${prop}`
+  const roleAdds: { key: string; accountId: string }[] = []
+  const denied = (what: string) => new TrackerError(`Jira ${what} failed: 403 {"errorMessages":["You must have global administrator rights in order to modify projects."]}`, 403)
+  const visible = (k: string) => {
+    const p = projects.find((x) => x.key === k || x.id === k)
+    return p && !access.hidden.has(p.key) ? p : undefined
+  }
   let n = 20000
   let tick = Date.parse('2026-12-07T00:00:00Z')
   const STATUS = {
@@ -140,22 +158,61 @@ export function fakeJira() {
       { id: '10001', name: 'Story', subtask: false },
       { id: '10002', name: 'Task', subtask: false },
       { id: '10003', name: 'Subtask', subtask: true },
+      { id: '10004', name: 'Bug', subtask: false },
     ],
     findUser: async (q) => (q === 'jordan@example.com' ? 'acc-jordan' : null),
-    listProjects: async () => projects.map((p) => ({ ...p })),
+    listProjects: async () => projects.filter((p) => !access.hidden.has(p.key)).map((p) => ({ ...p })),
     async createProject(p) {
+      if (!access.admin) throw denied('POST /rest/api/2/project')
       const proj = { id: String(10000 + projects.length), key: p.key, name: p.name }
       projects.push(proj)
       return proj
     },
     async deleteProject(k) {
+      if (!access.admin) throw denied(`DELETE /rest/api/2/project/${k}`)
       const i = projects.findIndex((p) => p.id === k || p.key === k)
       if (i >= 0) projects.splice(i, 1)
     },
-    registerWebhook: async (p) => void hooks.push(p),
+    async registerWebhook(p) {
+      if (!access.admin) throw new TrackerError('Jira POST /rest/webhooks/1.0/webhook failed: 403 You do not have permission to create WebHook', 403)
+      hooks.push(p)
+    },
+    async myPermissions(perms, key) {
+      const sp = key ? visible(key) : undefined
+      return Object.fromEntries(
+        perms.map((k) => [
+          k,
+          k === 'ADMINISTER' ? access.admin : !!sp && (access.admin || k === 'BROWSE_PROJECTS' || !access.notAdmin.has(sp.key)),
+        ]),
+      )
+    },
+    async getSpace(key) {
+      const p = visible(key)
+      return p ? { ...p, style: access.style.get(p.key) ?? 'next-gen' } : null
+    },
+    async createFields(key, typeId) {
+      const p = visible(key)!
+      const type = typeId === '10001' ? 'Story' : typeId === '10002' ? 'Task' : typeId === '10004' ? 'Bug' : 'Subtask'
+      return ['summary', 'description', ...((access.noLabels.get(p.key) ?? []).includes(type) ? [] : ['labels'])]
+    },
+    getProperty: async <T,>(key: string, prop: string) => (props.get(`${visible(key)?.key}/${prop}`) as T | undefined) ?? null,
+    async setProperty(key, prop, value) {
+      const p = visible(key)
+      if (!p || (!access.admin && access.notAdmin.has(p.key))) throw new TrackerError('Jira PUT property failed: 403', 403)
+      props.set(`${p.key}/${prop}`, value)
+    },
+    deleteProperty: async (key, prop) => void props.delete(`${visible(key)?.key}/${prop}`),
+    async addToRole(key, role, accountId) {
+      if (!access.roleApi) throw new TrackerError('Jira POST role failed: 403', 403)
+      const p = projects.find((x) => x.key === key)!
+      roleAdds.push({ key: p.key, accountId })
+      access.notAdmin.delete(p.key)
+      access.hidden.delete(p.key)
+      return role.test('Administrator')
+    },
   }
   const remove = (key: string) => issues.delete(find(key)!.id)
-  return { api, issues, comments, queries, hooks, projects, remove, find }
+  return { api, issues, comments, queries, hooks, projects, remove, find, access, props, roleAdds }
 }
 
 // In-memory GitHub: repos with issues (open/closed, labels), sub-issues and hooks.

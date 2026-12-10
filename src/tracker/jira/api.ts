@@ -43,6 +43,12 @@ export interface JiraProject {
   name: string
 }
 
+// A space (project) as GET /rest/api/3/project/{key} returns it. style: 'next-gen' =
+// team-managed, 'classic' = company-managed.
+export interface JiraSpace extends JiraProject {
+  style?: string
+}
+
 export interface JiraTransition {
   id: string
   name: string
@@ -68,6 +74,18 @@ export interface JiraApi {
   createProject(p: { key: string; name: string; description: string; leadAccountId: string }): Promise<JiraProject>
   deleteProject(idOrKey: string): Promise<void>
   registerWebhook(p: { name: string; url: string; jql: string; secret: string }): Promise<void>
+
+  // Space (project) administration, for spaces created by people (src/tracker/jira/spaces.ts).
+  // Which of these permissions the token's account has: globally, or in one space.
+  myPermissions(permissions: string[], projectKey?: string): Promise<Record<string, boolean>>
+  getSpace(key: string): Promise<JiraSpace | null> // null: missing, or the token can't see it
+  // Field ids a new issue of this type can set (create screen / layout).
+  createFields(projectKey: string, issueTypeId: string): Promise<string[]>
+  getProperty<T>(projectKey: string, prop: string): Promise<T | null>
+  setProperty(projectKey: string, prop: string, value: unknown): Promise<void>
+  deleteProperty(projectKey: string, prop: string): Promise<void>
+  // Adds a user to the space role whose name matches (e.g. Administrator). false = no such role.
+  addToRole(projectKey: string, roleName: RegExp, accountId: string): Promise<boolean>
 }
 
 export function createJiraApi(opts: { baseUrl: string; email: string; token: string; fetch?: typeof fetch; projectTemplate?: string }): JiraApi {
@@ -171,6 +189,41 @@ export function createJiraApi(opts: { baseUrl: string; email: string; token: str
       return { id: String(r!.id), key: r!.key, name: p.name }
     },
     deleteProject: async (k) => void (await call('DELETE', `/rest/api/2/project/${enc(k)}`)),
+
+    async myPermissions(permissions, projectKey) {
+      const q = `permissions=${enc(permissions.join(','))}${projectKey ? `&projectKey=${enc(projectKey)}` : ''}`
+      const r = await call<{ permissions: Record<string, { havePermission?: boolean }> }>('GET', `/rest/api/3/mypermissions?${q}`)
+      return Object.fromEntries(permissions.map((k) => [k, !!r?.permissions?.[k]?.havePermission]))
+    },
+    async getSpace(key) {
+      const r = await call<JiraSpace>('GET', `/rest/api/3/project/${enc(key)}`, undefined, true)
+      return r && { id: String(r.id), key: r.key, name: r.name, style: r.style }
+    },
+    async createFields(projectKey, issueTypeId) {
+      const out: string[] = []
+      for (let startAt = 0; ; ) {
+        const r = await call<{ fields?: { fieldId: string }[]; values?: { fieldId: string }[]; total?: number; isLast?: boolean }>(
+          'GET',
+          `/rest/api/3/issue/createmeta/${enc(projectKey)}/issuetypes/${enc(issueTypeId)}?startAt=${startAt}&maxResults=100`,
+        )
+        const page = r?.fields ?? r?.values ?? []
+        out.push(...page.map((f) => f.fieldId))
+        startAt += page.length
+        if (!page.length || r?.isLast === true || (r?.total !== undefined && startAt >= r.total) || (r?.total === undefined && r?.isLast === undefined)) break
+      }
+      return out
+    },
+    getProperty: async <T,>(k: string, prop: string) => (await call<{ value: T }>('GET', `/rest/api/3/project/${enc(k)}/properties/${enc(prop)}`, undefined, true))?.value ?? null,
+    setProperty: async (k, prop, value) => void (await call('PUT', `/rest/api/3/project/${enc(k)}/properties/${enc(prop)}`, value)),
+    deleteProperty: async (k, prop) => void (await call('DELETE', `/rest/api/3/project/${enc(k)}/properties/${enc(prop)}`, undefined, true)),
+    async addToRole(k, roleName, accountId) {
+      const roles = (await call<Record<string, string>>('GET', `/rest/api/3/project/${enc(k)}/role`)) ?? {}
+      const hit = Object.entries(roles).find(([name]) => roleName.test(name))
+      const id = hit && /\/role\/(\d+)\/?$/.exec(hit[1])?.[1]
+      if (!id) return false
+      await call('POST', `/rest/api/3/project/${enc(k)}/role/${id}`, { user: [accountId] })
+      return true
+    },
     registerWebhook: async (p) =>
       void (await call('POST', '/rest/webhooks/1.0/webhook', {
         name: p.name,

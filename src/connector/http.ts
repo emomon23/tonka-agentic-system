@@ -340,6 +340,22 @@ export function buildMcpServer(email: string, tools: ConnectorTools, store: Conn
         'Never create a demo project before reading back the summary that create_project returns and hearing a clear yes.',
     },
   )
+  // On Jira installs every tool talks about Jira spaces, not Azure DevOps projects.
+  if (tools.onJira) {
+    const reg = server.registerTool.bind(server) as (...args: unknown[]) => unknown
+    const jiraText = (t: string) =>
+      t
+        .replace(/an Azure DevOps project's/g, "a Jira space's")
+        .replace(/Azure DevOps projects/g, 'Jira spaces')
+        .replace(/an Azure DevOps project/g, 'a Jira space')
+        .replace(/Azure DevOps project/g, 'Jira space')
+        .replace(/ADO display name/g, 'Jira display name')
+        .replace(/as in Azure DevOps/g, 'as in Jira')
+    ;(server as unknown as { registerTool: (...args: unknown[]) => unknown }).registerTool = (name: unknown, def: unknown, ...rest: unknown[]) => {
+      const d = def as { description?: string }
+      return reg(name, d.description ? { ...d, description: jiraText(d.description) } : d, ...rest)
+    }
+  }
   const wrap =
     <A>(name: string, fn: (a: A) => Promise<string> | string) =>
     async (a: A) => {
@@ -354,7 +370,7 @@ export function buildMcpServer(email: string, tools: ConnectorTools, store: Conn
         return { content: [{ type: 'text' as const, text: msg }], isError: true }
       }
     }
-  const project = z.string().describe('The Azure DevOps project name (fuzzy matched among your projects, e.g. "anchor" for Anchor ERP).')
+  const project = z.string().describe(`The ${tools.onJira ? 'Jira space' : 'Azure DevOps project'} name (fuzzy matched among your projects, e.g. "anchor" for Anchor ERP).`)
 
   server.registerTool('whoami', { title: 'Who am I', description: 'Your email, role and projects on ' + brand.product + '.', inputSchema: {} }, wrap('whoami', () => tools.whoami(email)))
   server.registerTool(
@@ -367,7 +383,10 @@ export function buildMcpServer(email: string, tools: ConnectorTools, store: Conn
     {
       title: 'Create a project',
       description:
-        'For a DEMO project, first load and follow the demo playbook (get_playbook "demo"): ask all its questions, one at a time, before calling this. Demo projects take two calls: the first returns a summary and a confirm code; create only after the user confirms. Create (bootstrap) a new project: an Azure DevOps project with webhooks to the agents (or, with tracker gdrive, a Google Drive folder whose stories are Google Docs), a private GitHub repo (unless createRepo is false), and story #1 to initialize it. The agents then scaffold, build and host it. Only call this when the user clearly asks for a NEW project. If it is for a client, pass their email as owner: they are registered as a client and can then use this project from Claude. If it reports that it stopped part way, call it again with the same values: it finishes what was started (do not work around it with create_story). The result says whether the webhooks were tested and work.',
+        'For a DEMO project, first load and follow the demo playbook (get_playbook "demo"): ask all its questions, one at a time, before calling this. Demo projects take two calls: the first returns a summary and a confirm code; create only after the user confirms. Create (bootstrap) a new project: an Azure DevOps project with webhooks to the agents (or, with tracker gdrive, a Google Drive folder whose stories are Google Docs), a private GitHub repo (unless createRepo is false), and story #1 to initialize it. The agents then scaffold, build and host it. Only call this when the user clearly asks for a NEW project. If it is for a client, pass their email as owner: they are registered as a client and can then use this project from Claude. If it reports that it stopped part way, call it again with the same values: it finishes what was started (do not work around it with create_story). The result says whether the webhooks were tested and work.' +
+        (tools.onJira
+          ? ' JIRA: stories live in a Jira space named after the project. Call it again whenever it returns a NEEDS_* result: NEEDS_JIRA_SPACE (create the space in the browser), NEEDS_TOKEN_ADMIN (add the agents\' Jira account to the space), NEEDS_LABELS (add Labels to the space\'s work types) all mean follow get_playbook("jira-space") and then call create_project again as the result says. NEEDS_CONVERSION: ask the user whether to convert the existing space. BOOTSTRAP_FAILED: tell the user and wait for them to type "retry". EXISTS_READY / IN_PROGRESS: just tell the user.'
+          : ''),
       inputSchema: {
         name: z.string().describe('Project name, e.g. "Anchor ERP"'),
         description: z.string().describe('What the app is and what the first page should show'),
@@ -382,9 +401,16 @@ export function buildMcpServer(email: string, tools: ConnectorTools, store: Conn
           .optional()
           .describe('Default true. false = do not create a GitHub repo: the app is built and hosted from local git on the agents box until create_repo is used.'),
         tracker: z
-          .enum(['ado', 'gdrive'])
+          .enum(['ado', 'gdrive', 'jira'])
           .optional()
-          .describe("Where the stories live. Default 'ado' (Azure DevOps). 'gdrive' = a Google Drive folder named after the project, one Google Doc per story (use when the user says to use Google Drive instead of ADO)."),
+          .describe(
+            tools.onJira
+              ? "Where the stories live. Default 'jira' (a Jira space, the configured tracker). 'gdrive' = a Google Drive folder named after the project, one Google Doc per story (only when the user asks for Google Drive)."
+              : "Where the stories live. Default 'ado' (Azure DevOps). 'gdrive' = a Google Drive folder named after the project, one Google Doc per story (use when the user says to use Google Drive instead of ADO).",
+          ),
+        jiraSpaceKey: z.string().optional().describe('Jira only: the key of an existing space to use (as a NEEDS_* result asks, e.g. after creating the space in the browser).'),
+        convert: z.boolean().optional().describe('Jira only: true = the user agreed to convert an existing space (NEEDS_CONVERSION) into an agentic project.'),
+        retry: z.boolean().optional().describe('true = rerun the project setup after BOOTSTRAP_FAILED, once the user typed "retry".'),
         demo: z
           .boolean()
           .optional()

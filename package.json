@@ -1,6 +1,6 @@
 {
   "name": "tonkasource-agents",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "private": true,
   "description": "Generic multi-project agent engine: Azure DevOps stories in, shipped code out.",
   "type": "module",

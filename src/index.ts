@@ -15,6 +15,7 @@ import { createGithubIssuesApi } from './tracker/github/api.js'
 import { createGithubIssuesTracker } from './tracker/github/index.js'
 import { createJiraApi } from './tracker/jira/api.js'
 import { createJiraTracker } from './tracker/jira/index.js'
+import { createJiraSpaces } from './tracker/jira/spaces.js'
 import { RefStore } from './tracker/refs.js'
 import { createNotifier } from './notify.js'
 import { runStory } from './story/index.js'
@@ -58,7 +59,7 @@ import { workItemTracker } from './tracker/workitem.js'
 import { escapeHtml } from './util/html.js'
 import { startWorker } from './queue/worker.js'
 import { pruneDeleted, reconcileOnce } from './reconcile.js'
-import { Registry } from './router/registry.js'
+import { Registry, slugify } from './router/registry.js'
 import { brand } from './brand.js'
 import { AGENT_GID, initIsolation, type Isolation } from './agents/isolation.js'
 
@@ -109,10 +110,14 @@ async function main() {
   // Jira and GitHub Issues (src/tracker/jira, src/tracker/github), next to Azure DevOps and
   // Drive: the combined tracker sends each call to the tracker that owns the id or project.
   const refs = new RefStore(db)
-  const jira =
+  const jiraApi =
     cfg.JIRA_URL && cfg.JIRA_EMAIL && cfg.JIRA_API_TOKEN
+      ? createJiraApi({ baseUrl: cfg.JIRA_URL, email: cfg.JIRA_EMAIL, token: cfg.JIRA_API_TOKEN, projectTemplate: cfg.JIRA_PROJECT_TEMPLATE })
+      : undefined
+  const jira =
+    jiraApi
       ? createJiraTracker({
-          api: createJiraApi({ baseUrl: cfg.JIRA_URL, email: cfg.JIRA_EMAIL, token: cfg.JIRA_API_TOKEN, projectTemplate: cfg.JIRA_PROJECT_TEMPLATE }),
+          api: jiraApi,
           refs,
           storyTypes: cfg.JIRA_STORY_TYPES,
           taskType: cfg.JIRA_TASK_TYPE,
@@ -248,6 +253,12 @@ async function main() {
     },
     store,
     ado,
+    // New projects in Jira: create_project checks, adopts and marks Jira spaces.
+    jira:
+      cfg.TRACKER === 'jira' && jiraApi
+        ? createJiraSpaces({ api: jiraApi, email: cfg.JIRA_EMAIL!, storyTypes: cfg.JIRA_STORY_TYPES, taskType: cfg.JIRA_TASK_TYPE })
+        : undefined,
+    repoDescription: (name) => codeHost.repoDescription?.(codeHost.urlFor(name)) ?? Promise.resolve(null),
     gdrive,
     postGdriveHook,
     notify: (subject, text) => notify.notify(subject, text),
@@ -293,7 +304,7 @@ async function main() {
       },
       project: (id) => {
         const r = registry.get(id)
-        return r ? { slug: r.slug, status: r.status } : undefined
+        return r ? { slug: r.slug, status: r.status, bootstrapStoryId: r.bootstrap_story_id, lastError: r.last_error } : undefined
       },
       triggers: (id) => registry.get(id)?.triggers ?? null,
       environments: environmentsOf,
@@ -469,7 +480,8 @@ async function main() {
         return null
       }
     },
-    setupCheck: (write) => setupCheck({ tracker: ado, codeHost, autobuildTag: cfg.AUTOBUILD_TAG, write }),
+    setupCheck: (write) =>
+      setupCheck({ tracker: ado, codeHost, autobuildTag: cfg.AUTOBUILD_TAG, write, ours: (p) => !!registry.get(p.id) || projectIsLive(slugify(p.name)) }),
     extend: (a) => {
       registerConnector(a, { store, tools, log, baseUrl: cfg.PUBLIC_BASE_URL, providers, password: ownerPassword, redirectHosts: [...DEFAULT_REDIRECT_HOSTS, ...(cfg.CONNECTOR_REDIRECT_HOSTS ?? '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean)] })
       if (cfg.GOOGLE_CLIENT_ID && cfg.GOOGLE_CLIENT_SECRET) {
