@@ -19,6 +19,8 @@ export interface Answers {
   tracker: (typeof TRACKERS)[number]
   codeHost: (typeof CODE_HOSTS)[number]
   ownerEmail?: string
+  // What the owner calls their system: "BCBC" makes it the "BCBC Tonka Agentic System".
+  systemName?: string
   publicUrl?: string // https://agents.example.com (standalone/server)
   appsDomain?: string // apps.example.com: <slug>.<appsDomain> for apps hosted here
   projectsDir?: string // unused since 0.6.3: project clones live in the tonka-projects Docker volume
@@ -81,6 +83,7 @@ export const QUESTIONS: Question[] = [
   { key: 'role', flag: 'role', text: 'What is this machine? standalone = everything here; server = a team server; worker = a laptop that joins a team server', choices: ROLES },
   { key: 'teamServerUrl', flag: 'team-server', text: 'Team server URL (https://...)', when: (a) => a.role === 'worker', required: true },
   { key: 'workerName', flag: 'worker-name', text: "This worker's name (shown on the team page)", when: (a) => a.role === 'worker' },
+  { key: 'systemName', flag: 'system-name', text: 'What do you want to call your system? For example BCBC, which makes it the "BCBC Tonka Agentic System" (empty = Tonka Agentic System)', when: notWorker },
   { key: 'tracker', flag: 'tracker', text: 'Where are the stories? ado = Azure DevOps, jira, github-issues, gdrive = Google Drive', choices: TRACKERS },
   { key: 'adoOrg', flag: 'ado-org', text: 'Azure DevOps organization (the name in dev.azure.com/<org>)', when: (a) => a.tracker === 'ado' || a.codeHost === 'ado-repos', required: true },
   { key: 'jiraUrl', flag: 'jira-url', text: 'Jira site URL (https://<site>.atlassian.net)', when: (a) => a.tracker === 'jira', required: true },
@@ -123,10 +126,42 @@ export function parseAnswer(q: Question, raw: string): Answers[keyof Answers] | 
   }
   if (q.list) return v.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
   if (/url$/i.test(q.key) && !/^https?:\/\/[^\s]+$/.test(v)) throw new Error(`${q.flag} must be a URL starting with https://`)
+  if (q.key === 'systemName') {
+    const name = v.replace(/\s*(tonka\s+)?agentic\s+system\s*$/i, '').trim()
+    if (!name) return undefined
+    if (!/^[\p{L}\p{N}][\p{L}\p{N} .&'-]{0,39}$/u.test(name)) throw new Error(`${q.flag}: up to 40 letters, digits, spaces and . & ' -`)
+    return name
+  }
   if (q.key === 'ownerEmail' || q.key === 'jiraEmail') {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) throw new Error(`${q.flag} must be an email address`)
   }
   return v.replace(/\/+$/, '')
+}
+
+// ---- moving pre-0.6.3 folders into Docker volumes ---------------------------------------
+// Since 0.6.3 the engine's data, logs, run transcripts and project clones live in Docker
+// volumes (file permissions are enforced there, even on Docker Desktop). An install from before
+// keeps them in folders next to agentic.yaml, and in PROJECTS_HOST_DIR: setup moves them in.
+export interface FolderMove {
+  from: string // absolute folder
+  volume: string
+  what: string
+}
+
+export function folderMoves(
+  dir: string,
+  existingEnv: Record<string, string>,
+  has: (path: string) => boolean, // the path exists (and, for folders, is not empty)
+  join: (...p: string[]) => string,
+): FolderMove[] {
+  // Only an install whose engine database is still in ./data.
+  if (!has(join(dir, 'data', 'agents.sqlite'))) return []
+  const out: FolderMove[] = [{ from: join(dir, 'data'), volume: 'tonka-agents-data', what: "the engine's data" }]
+  if (has(join(dir, 'logs'))) out.push({ from: join(dir, 'logs'), volume: 'tonka-agents-logs', what: 'logs' })
+  if (has(join(dir, 'runs'))) out.push({ from: join(dir, 'runs'), volume: 'tonka-agents-runs', what: 'run transcripts' })
+  const projects = existingEnv.PROJECTS_HOST_DIR?.trim()
+  if (projects && has(projects)) out.push({ from: projects, volume: 'tonka-projects', what: 'project clones' })
+  return out
 }
 
 // ---- flags --------------------------------------------------------------------------------
@@ -136,7 +171,7 @@ export interface Parsed {
   bools: Set<string>
 }
 
-const BOOL_FLAGS = new Set(['yes', 'reconfigure', 'no-start', 'help', 'keep-secrets', 'web', 'no-web', 'adopt'])
+const BOOL_FLAGS = new Set(['yes', 'reconfigure', 'no-start', 'help', 'keep-secrets', 'web', 'no-web', 'adopt', 'write'])
 
 export function parseArgs(argv: string[]): Parsed {
   const first = argv[0]
@@ -187,7 +222,7 @@ export function secretsFor(a: Answers): SecretSpec[] {
       name: 'GITHUB_TOKEN',
       label: 'GitHub token',
       page: 'https://github.com/settings/personal-access-tokens/new',
-      scopes: `Fine-grained, resource owner ${a.githubOwner ?? 'you'}, all repositories: Contents, Pull requests, Workflows${a.tracker === 'github-issues' ? ', Issues' : ''} (read and write), Administration (read and write; only needed to create and delete repos, leave it off if you create repos yourself). Use a fine-grained token limited to the repos the agents should touch; the installer does not reuse \`gh auth token\` unless AGENTIC_USE_GH_TOKEN=1.`,
+      scopes: `Use a GitHub account or organization just for the agents' repos (${a.githubOwner ?? 'the owner above'}), never one that holds anything else. Fine-grained token, resource owner ${a.githubOwner ?? 'that account'}, Repository access: All repositories ("Only select repositories" can't push to the repos the agents create). Permissions, read and write: Contents, Pull requests, Workflows${a.tracker === 'github-issues' ? ', Issues' : ''}, Administration (creates the repos). The installer does not reuse \`gh auth token\` unless AGENTIC_USE_GH_TOKEN=1.`,
     })
   }
   if (a.codeHost === 'gitlab') {
@@ -232,8 +267,13 @@ export async function testSecret(name: string, value: string, a: Answers, fetchI
       return verdict(r.status, `signed in as ${(r.body.displayName as string | undefined) ?? a.jiraEmail}`)
     }
     case 'GITHUB_TOKEN': {
-      const r = await get('https://api.github.com/user', { Authorization: `Bearer ${value}`, 'X-GitHub-Api-Version': '2022-11-28' })
-      return verdict(r.status, `signed in as ${(r.body.login as string | undefined) ?? '?'}`)
+      const h = { Authorization: `Bearer ${value}`, 'X-GitHub-Api-Version': '2022-11-28' }
+      const r = await get('https://api.github.com/user', h)
+      const login = (r.body.login as string | undefined) ?? '?'
+      if (r.status !== 200 || !a.githubOwner || a.githubOwner.toLowerCase() === login.toLowerCase()) return verdict(r.status, `signed in as ${login}`)
+      // Repos go under another owner (an organization): check the token can see it.
+      const o = await get(`https://api.github.com/users/${encodeURIComponent(a.githubOwner)}`, h)
+      return o.status === 200 ? verdict(200, `signed in as ${login}; can see ${a.githubOwner}`) : { ok: false, detail: `signed in as ${login}, but ${a.githubOwner} was not found (HTTP ${o.status})` }
     }
     case 'GITLAB_TOKEN': {
       const r = await get(`${a.gitlabUrl ?? 'https://gitlab.com'}/api/v4/user`, { 'PRIVATE-TOKEN': value })
@@ -253,6 +293,9 @@ export async function testSecret(name: string, value: string, a: Answers, fetchI
 // ---- what gets written ----------------------------------------------------------------------
 const TRIGGER_JSON = (a: Answers) =>
   JSON.stringify({ architect: { on: a.architect, ...(a.architect === 'on-assignment' && a.assignee ? { assignee: a.assignee } : {}) }, build: { on: a.build } })
+
+// "BCBC Tonka Agentic System", or "Tonka Agentic System" without a name.
+export const systemTitle = (a: Partial<Answers>) => (a.systemName ? `${a.systemName} Tonka Agentic System` : 'Tonka Agentic System')
 
 // The .env values for these answers (non-secret settings plus the secrets given).
 // Generated secrets (webhook, admin, host-runner tokens) are made once and kept on reconfigure.
@@ -276,6 +319,11 @@ export function envFor(a: Answers, secrets: Record<string, string>, existing: Re
     COMPOSE_PROFILES: a.role !== 'worker' && a.tunnel !== 'none' ? a.tunnel : '',
     // Cloudflare's client-IP header is trustworthy only behind the Cloudflare tunnel.
     TRUST_CF_HEADER: a.role !== 'worker' && a.tunnel === 'cloudflared' ? '1' : '0',
+  }
+  if (a.role !== 'worker') {
+    // The name the dashboard, emails, stories and Claude's tools use (src/brand.ts).
+    e.PRODUCT_NAME = systemTitle(a)
+    if (a.systemName) e.PRODUCT_SHORT_NAME = e.OPERATOR_NAME = a.systemName
   }
   if (a.ownerEmail) e.OWNER_EMAIL = e.ADO_ASSIGNEE = a.ownerEmail
   if (a.publicUrl) e.PUBLIC_BASE_URL = a.publicUrl

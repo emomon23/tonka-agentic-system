@@ -29,6 +29,8 @@ export interface GitHost {
   repoExists(repoUrl: string): Promise<boolean>
   // A repo's description, or null when it doesn't exist (optional; GitHub only for now).
   repoDescription?(repoUrl: string): Promise<string | null>
+  // Whether the token may push to this repo (null = can't tell). Optional; GitHub only for now.
+  canPush?(repoUrl: string): Promise<boolean | null>
   // null when the token's rights can't be read.
   canDeleteRepo(): Promise<boolean | null>
   deleteRepo(ownerAndName: string): Promise<void>

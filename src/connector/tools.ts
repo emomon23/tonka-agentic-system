@@ -48,6 +48,9 @@ export interface ConnectorDeps {
   // A repo's description by name (null = no such repo): an existing repo the agents made
   // earlier (e.g. a create_project that stopped part way) is reused, not duplicated.
   repoDescription?: (name: string) => Promise<string | null>
+  // Whether the token may push to a repo (null = can't tell): checked right after a repo is
+  // created or reused, so story #1 doesn't fail on it later.
+  canPush?: (repoUrl: string) => Promise<boolean | null>
   createRepo: (name: string, description: string) => Promise<string> // returns the https URL
   repoUrlFor?: (name: string) => string // the URL a new repo would get (for summaries)
   unregister: (adoProjectId: string) => void
@@ -359,6 +362,15 @@ export class ConnectorTools {
       save()
     }
     if (plan && (marker as SpaceMarker | null)?.repoUrl !== repoUrl) await remark({ repoUrl }).catch(() => undefined)
+    if (repoUrl && this.d.canPush && (await this.d.canPush(repoUrl).catch(() => null)) === false) {
+      this.d.store.audit(u.email, 'create_project', name, `stopped: token cannot push to ${repoUrl}`)
+      throw new ToolError(
+        `Creating ${name} stopped: the GitHub token can't push to ${repoUrl} (the repo exists, but the token doesn't cover it). ` +
+          `No story was created yet. Fix the token on GitHub (Settings > Developer settings > Fine-grained tokens): set Repository access to All repositories ` +
+          `("Only select repositories" never covers repos created later), with Contents, Pull requests, Workflows and Administration read and write. ` +
+          `The token's value doesn't change. Then call create_project again with the same values: it reuses that repo and finishes.`,
+      )
+    }
     let project: TrackerProject
     try {
       project = jiraSpace ?? existing ?? (drive ? await this.d.gdrive!.createProject(name, projDesc) : await this.d.ado.createProject(name, projDesc))

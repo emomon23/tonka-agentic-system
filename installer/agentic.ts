@@ -8,7 +8,7 @@
 // Secrets come from environment variables of the same name, a hidden prompt, or (--web, the
 // default without a terminal) a one-time form on 127.0.0.1 that the person opens themselves.
 import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
@@ -36,6 +36,8 @@ import {
   type Answers,
   type Layout,
   type SecretSpec,
+  systemTitle,
+  folderMoves,
 } from './lib.ts'
 import { IMAGE_DIGESTS, INSTALLER_VERSION, releaseCompose, stackFiles } from './embedded.ts'
 import { collectSecretsViaWeb } from './secrets-form.ts'
@@ -53,6 +55,8 @@ function help(): void {
   say('  --web | --no-web     secrets through a one-time local web form (default without a terminal)')
   say('  --no-start           write the files but do not start the containers')
   say('  --adopt              update a .env that setup did not write (keeps every other line)')
+  say('\nverify checks every token and the engine without changing anything; verify --write also')
+  say('adds and removes a label on one story in a project the agents work on.')
   say('\nSecrets: set ADO_PAT, JIRA_API_TOKEN, GITHUB_TOKEN, GITLAB_TOKEN, ANTHROPIC_API_KEY, TEAM_JOIN_CODE,')
   say('TUNNEL_TOKEN, NGROK_AUTHTOKEN or OWNER_PASSWORD in the environment to skip their prompts.')
 }
@@ -245,6 +249,42 @@ function compose(dir: string, a: Answers, args: string[]): number {
   return r.status ?? 1
 }
 
+// Moves an older install's data folders into the Docker volumes (see folderMoves). Never copies
+// into a volume that already has something in it; the folders are kept, renamed *.pre-0.6.3.
+function moveFoldersToVolumes(dir: string, a: Answers, existing: Record<string, string>): void {
+  const has = (p: string) => existsSync(p) && (!statSync(p).isDirectory() || readdirSync(p).length > 0)
+  const moves = folderMoves(resolve(dir), existing, has, join)
+  if (!moves.length) return
+  say('\nThis install keeps its data in folders; since 0.6.3 it lives in Docker volumes. Moving it:')
+  compose(dir, a, ['stop', 'agents', 'host-runner'])
+  const helper = 'alpine:3.21'
+  const docker = (args: string[]) => spawnSync('docker', args, { encoding: 'utf8' })
+  for (const m of moves) {
+    docker(['volume', 'create', m.volume])
+    const peek = docker(['run', '--rm', '-v', `${m.volume}:/to`, helper, 'sh', '-c', 'ls -A /to | head -1'])
+    if (peek.status !== 0) {
+      say(`  ${m.what}: could not check volume ${m.volume} (${(peek.stderr || '').trim().slice(0, 200)}); left in ${m.from}`)
+      continue
+    }
+    if (peek.stdout.trim()) {
+      say(`  ${m.what}: volume ${m.volume} already has data, so ${m.from} was NOT copied. Compare them before deleting either.`)
+      continue
+    }
+    const cp = docker(['run', '--rm', '--mount', `type=bind,src=${m.from},dst=/from,readonly`, '-v', `${m.volume}:/to`, helper, 'sh', '-c', 'cp -a /from/. /to/ && chown -R 1000:1000 /to'])
+    if (cp.status !== 0) {
+      say(`  ${m.what}: copying ${m.from} into ${m.volume} failed (${(cp.stderr || '').trim().slice(0, 200)}); left as it was`)
+      continue
+    }
+    const kept = `${m.from}.pre-0.6.3`
+    try {
+      renameSync(m.from, kept)
+      say(`  ${m.what}: copied into volume ${m.volume}; the folder is kept as ${kept}`)
+    } catch {
+      say(`  ${m.what}: copied into volume ${m.volume}; ${m.from} is no longer used (rename or delete it later)`)
+    }
+  }
+}
+
 async function waitHealthy(url: string, ms = 180_000): Promise<boolean> {
   const end = Date.now() + ms
   while (Date.now() < end) {
@@ -303,10 +343,12 @@ async function setup(flags: Record<string, string>, bools: Set<string>, dir: str
     return
   }
   for (const net of ['tonkasource-db', 'tonkasource-apps']) spawnSync('docker', ['network', 'create', net], { stdio: 'ignore' })
+  moveFoldersToVolumes(dir, a, existing)
   say(layout === 'checkout' ? '\nBuilding and starting the containers (the first build takes a few minutes)...' : '\nDownloading and starting the containers (a few minutes the first time)...')
   const services = servicesFor(a, layout)
   if (compose(dir, a, ['up', '-d', ...(layout === 'checkout' ? ['--build'] : ['--pull', 'missing']), ...services]) !== 0) throw new Error('docker compose up failed (see above)')
-  await verify(dir, a, true)
+  // Read-only: the checks ping each service; nothing is created or changed during setup.
+  await verify(dir, a)
 }
 
 async function verify(dir: string, a?: Answers, write = false): Promise<void> {
@@ -339,14 +381,24 @@ async function verify(dir: string, a?: Answers, write = false): Promise<void> {
       say(`Engine self-check: could not run (${(e as Error).message})`)
     }
   }
+  say(bad ? `\n${bad} check(s) need attention.` : '\nAll checks passed.')
   if (ans.role !== 'worker') {
     const base = env.PUBLIC_BASE_URL
+    const title = env.PRODUCT_NAME || systemTitle(ans)
+    if (!bad) say(`\nYour ${title} is set up and ready for its first project.`)
     say('\nNext:')
-    if (base) say(`  Dashboard: ${base}   Claude connector: ${base}/claude (Settings > Connectors > Add custom connector)`)
+    if (base) say(`  Dashboard: ${base}`)
     else say(`  Dashboard: ${local} (only on this computer until a public URL is set)`)
+    say(
+      base
+        ? `  Connect Claude: Settings > Connectors > Add custom connector, URL ${base}/claude (sign in as ${ans.ownerEmail ?? 'the owner'})`
+        : `  Connect Claude Code: claude mcp add --transport http agentic http://localhost:${env.ENGINE_PORT || '3000'}/claude   (then /mcp to sign in as ${ans.ownerEmail ?? 'the owner'})`,
+    )
+    say('  Try it with a demo: in Claude, say "build a demo project". It asks a few questions, creates nothing until you confirm,')
+    say('  and "delete the demo project <name>" removes it completely afterwards.')
+    say('  Or start a real one: say "create a new project called <name>".')
     if (ans.intake === 'webhooks') say(`  Webhooks: point your tracker's service hook at ${base ?? '<public url>'}/webhook${ans.tracker === 'jira' ? '/jira' : ans.tracker === 'github-issues' ? '/github' : ''} (see SETUP.md, step 5)`)
   } else say(`\nThis worker reports to ${ans.teamServerUrl}/team.`)
-  say(bad ? `\n${bad} check(s) need attention.` : '\nAll checks passed.')
   if (bad) process.exitCode = 1
 }
 
@@ -379,7 +431,7 @@ async function main(): Promise<void> {
     return
   }
   if (command === 'setup') return setup(flags, bools, dir)
-  if (command === 'verify') return verify(dir)
+  if (command === 'verify') return verify(dir, undefined, bools.has('write'))
   if (command === 'uninstall') return uninstall(dir, bools)
   throw new Error(`unknown command "${command}" (setup, verify, uninstall)`)
 }

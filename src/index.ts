@@ -259,6 +259,7 @@ async function main() {
         ? createJiraSpaces({ api: jiraApi, email: cfg.JIRA_EMAIL!, storyTypes: cfg.JIRA_STORY_TYPES, taskType: cfg.JIRA_TASK_TYPE })
         : undefined,
     repoDescription: (name) => codeHost.repoDescription?.(codeHost.urlFor(name)) ?? Promise.resolve(null),
+    canPush: (url) => codeHost.canPush?.(url) ?? Promise.resolve(null),
     gdrive,
     postGdriveHook,
     notify: (subject, text) => notify.notify(subject, text),

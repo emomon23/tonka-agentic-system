@@ -53,4 +53,16 @@ describe('/setup', () => {
     expect(r.body).not.toContain('{{')
     expect((await app.inject({ url: '/setup.md' })).headers['content-type']).toContain('text/markdown')
   })
+
+  it('tells Claude to create nothing during setup, then offer a demo and say how', () => {
+    const { readFileSync } = require('node:fs') as typeof import('node:fs')
+    const md = readFileSync('site/SETUP.md', 'utf8')
+    expect(md).toContain("Don't create a test project, repo or story yourself")
+    expect(md).toContain('is set up and ready for its first project')
+    expect(md).toContain('Would you like to create a demo project now?')
+    expect(md).toContain('"build a demo project"')
+    expect(md).toContain('BCBC Tonka Agentic System')
+    expect(md).not.toContain('Have them create a small story')
+    expect(md).not.toContain('limit it to the repos the agents should touch')
+  })
 })

@@ -19,7 +19,7 @@ const ADMIN = 'alex@example.com'
 const BASE = 'https://agents.example.com'
 const ARGS = { name: 'Harbor Log', description: 'A log of boats in the harbor' }
 
-function setup(o: { admin?: boolean; repos?: Record<string, string> } = {}) {
+function setup(o: { admin?: boolean; repos?: Record<string, string>; push?: { can: boolean | null } } = {}) {
   const db = openDb(':memory:')
   const store = new ConnectorStore(db)
   store.ensureOwner(OWNER)
@@ -38,6 +38,7 @@ function setup(o: { admin?: boolean; repos?: Record<string, string> } = {}) {
     createRepo: async (name) => (repos.push(name), `https://github.com/acme/${name}`),
     repoUrlFor: (name) => `https://github.com/acme/${name}`,
     repoDescription: async (name) => existingRepos[name] ?? null,
+    canPush: async () => o.push?.can ?? null,
     unregister: (id) => void registered.delete(id),
     kickoff: async (_p, id) => void kicked.push(id),
     cfg: { org: '', publicBaseUrl: BASE, webhookSecret: 'secret-secret-secret', assignee: OWNER, appsDomain: 'example.com', ownerEmail: OWNER },
@@ -205,6 +206,24 @@ describe('create_project on Jira without a Jira admin token', () => {
     expect(t.kicked).toEqual([sid])
     const story = [...t.j.issues.values()].find((i) => i.fields.summary === 'Initialize Harbor Log')!
     expect(story.fields.labels).not.toContain('agent:blocked')
+  })
+})
+
+describe('create_project when the GitHub token cannot push to the new repo', () => {
+  it('stops before story #1 with the token fix, then finishes with the same repo once access is fixed', async () => {
+    const push = { can: false as boolean | null }
+    const t = setup({ admin: true, push })
+    const err = await t.tools.createProject(OWNER, ARGS).catch((e: Error) => e.message)
+    expect(err).toContain("the GitHub token can't push to https://github.com/acme/harbor-log")
+    expect(err).toContain('All repositories')
+    expect(err).toContain('call create_project again with the same values')
+    expect(t.j.issues.size).toBe(0) // no story to get stuck
+    expect(t.kicked).toEqual([])
+
+    push.can = true // the user set Repository access to All repositories
+    const done = await t.tools.createProject(OWNER, ARGS)
+    expect(done).toContain('Finished creating Harbor Log (it had stopped part way)')
+    expect(t.repos).toEqual(['harbor-log']) // created once, reused
   })
 })
 

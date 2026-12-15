@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { DEFAULTS, INSTALL_GITIGNORE, applicable, installEnv, layoutOf, servicesFor, envFor, mergeEnv, parseAnswer, parseArgs, parseEnv, parseYaml, QUESTIONS, secretsFor, testSecret, yamlFor, type Answers } from '../installer/lib.js'
+import { DEFAULTS, folderMoves, INSTALL_GITIGNORE, applicable, installEnv, layoutOf, servicesFor, envFor, mergeEnv, parseAnswer, parseArgs, parseEnv, parseYaml, QUESTIONS, secretsFor, testSecret, yamlFor, type Answers } from '../installer/lib.js'
 import { collectSecretsViaWeb, formHtml } from '../installer/secrets-form.js'
 import { loadConfig } from '../src/config.js'
 import { parseStoredTriggers } from '../src/project/triggers.js'
@@ -86,6 +86,52 @@ describe('installer', () => {
     expect((await testSecret('ANTHROPIC_API_KEY', 'k', jira, fake(200, {}))).ok).toBe(true)
     expect(seen[2]!.headers['x-api-key']).toBe('k')
     expect((await testSecret('OWNER_PASSWORD', 'short', jira)).ok).toBe(false)
+  })
+
+  it('names the system: "BCBC" makes it the BCBC Tonka Agentic System, everywhere the engine shows its name', async () => {
+    const q = QUESTIONS.find((x) => x.key === 'systemName')!
+    expect(applicable({ ...DEFAULTS, role: 'worker' }).map((x) => x.key)).not.toContain('systemName')
+    expect(parseAnswer(q, 'BCBC')).toBe('BCBC')
+    expect(parseAnswer(q, 'BCBC Tonka Agentic System')).toBe('BCBC') // they typed the whole title
+    expect(parseAnswer(q, '')).toBeUndefined() // optional
+    expect(() => parseAnswer(q, 'x'.repeat(41))).toThrow('up to 40')
+    const env = envFor({ ...jira, systemName: 'BCBC' }, { JIRA_API_TOKEN: 'jt', GITLAB_TOKEN: 'gt', ANTHROPIC_API_KEY: 'ak' })
+    expect(env).toMatchObject({ PRODUCT_NAME: 'BCBC Tonka Agentic System', PRODUCT_SHORT_NAME: 'BCBC', OPERATOR_NAME: 'BCBC' })
+    expect(loadConfig({ ...env, PROJECTS_DIR: '/work/projects' })).toMatchObject({ PRODUCT_NAME: 'BCBC Tonka Agentic System' })
+    const plain = envFor(jira, {})
+    expect(plain.PRODUCT_NAME).toBe('Tonka Agentic System')
+    expect(plain.PRODUCT_SHORT_NAME).toBeUndefined()
+    expect(envFor({ ...DEFAULTS, role: 'worker', teamServerUrl: 'https://t.io' }, {}).PRODUCT_NAME).toBeUndefined()
+  })
+
+  it('asks for a GitHub token on an account just for the agents, covering all its repos, and checks it sees the owner', async () => {
+    const gh: Answers = { ...DEFAULTS, codeHost: 'github', githubOwner: 'acme-apps' }
+    const spec = secretsFor(gh).find((x) => x.name === 'GITHUB_TOKEN')!
+    expect(spec.scopes).toContain('just for the agents')
+    expect(spec.scopes).toContain('All repositories')
+    expect(spec.scopes).toContain('Administration')
+    const calls: string[] = []
+    const fake = (owner: number) =>
+      (async (url: string) => {
+        calls.push(url)
+        return new Response(JSON.stringify(url.endsWith('/user') ? { login: 'agents-bot' } : {}), { status: url.endsWith('/user') ? 200 : owner })
+      }) as unknown as typeof fetch
+    expect(await testSecret('GITHUB_TOKEN', 't', gh, fake(200))).toEqual({ ok: true, detail: 'signed in as agents-bot; can see acme-apps' })
+    expect(calls).toEqual(['https://api.github.com/user', 'https://api.github.com/users/acme-apps']) // reads only
+    expect(await testSecret('GITHUB_TOKEN', 't', gh, fake(404))).toMatchObject({ ok: false, detail: expect.stringContaining('acme-apps was not found') })
+  })
+
+  it('moves a pre-0.6.3 install\'s folders into the Docker volumes, and only such an install', () => {
+    const j = (...p: string[]) => p.join('/')
+    const files = new Set(['/inst/data/agents.sqlite', '/inst/data', '/inst/runs', '/srv/projects'])
+    const moves = folderMoves('/inst', { PROJECTS_HOST_DIR: '/srv/projects' }, (p) => files.has(p), j)
+    expect(moves.map((m) => [m.from, m.volume])).toEqual([
+      ['/inst/data', 'tonka-agents-data'],
+      ['/inst/runs', 'tonka-agents-runs'],
+      ['/srv/projects', 'tonka-projects'],
+    ])
+    // Already on volumes (no database in ./data): nothing to move.
+    expect(folderMoves('/inst', { PROJECTS_HOST_DIR: '/srv/projects' }, (p) => p === '/srv/projects', j)).toEqual([])
   })
 
   it('takes secrets through a one-time local form that needs its token and rejects bad values', async () => {

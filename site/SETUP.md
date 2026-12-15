@@ -62,6 +62,7 @@ Ask these one at a time, in this order, and keep the answers for step 4. Skip a 
 
 1. **What is this machine?** `standalone` (everything runs here) [default], `server` (a team's central server: dashboard, connector, merge lock), or `worker` (a developer laptop that joins a team server).
    - worker: the **team server URL**, and a **name** for this worker.
+   - *(not for workers)* **What do you want to call your system?** For example `BCBC`, which makes it the **BCBC Tonka Agentic System**. That name shows on the dashboard, in emails, on stories and in Claude. [none: "Tonka Agentic System"]
 2. **Where are the stories?** `ado` (Azure DevOps), `jira`, `github-issues`, or `gdrive` (Google Drive).
    - ado (or ADO Repos below): the **organization** name, as in `dev.azure.com/<org>`.
    - jira: the **site URL** (`https://<site>.atlassian.net`) and the **account email** the API token will belong to.
@@ -88,7 +89,7 @@ Turn the answers into flags (`node agentic.mjs --help` lists all of them). Use `
 
 ```
 node agentic.mjs setup --yes --web \
-  --role standalone --tracker jira --jira-url https://acme.atlassian.net --jira-email dev@acme.io \
+  --role standalone --system-name BCBC --tracker jira --jira-url https://acme.atlassian.net --jira-email dev@acme.io \
   --code-host gitlab --gitlab-namespace acme --owner-email owner@acme.io \
   --intake polling --tunnel none --architect on-active --build after-architect \
   --merge pr --deploy staging --stacks node,dotnet --budget 20
@@ -100,7 +101,7 @@ The installer prints a link like `http://127.0.0.1:PORT/?t=...`. **Ask the perso
 |---|---|---|
 | Azure DevOps PAT | `https://dev.azure.com/<org>/_usersSettings/tokens` | **This organization only.** Work Items: Read, write & manage; Project and Team: Read; Code: Read, write & manage (only for ADO Repos). Note the expiry date. |
 | Jira API token | https://id.atlassian.com/manage-profile/security/api-tokens | the account whose email they gave. A normal user is fine: it must be an **Administrator of each space** the agents use (see "Jira spaces" below). Only a Jira admin account can also create spaces and webhooks itself. |
-| GitHub | https://github.com/settings/personal-access-tokens/new (fine-grained; limit it to the repos the agents should touch) | Contents, Pull requests, Workflows (and Issues for GitHub Issues): read and write. Administration: read and write only if the agents should create and delete repos. |
+| GitHub | https://github.com/settings/personal-access-tokens/new (fine-grained) | Use a GitHub **account or organization just for the agents' repos**, never one that holds anything else. Resource owner: that account; Repository access: **All repositories** ("Only select repositories" can't push to the repos the agents create). Read and write: Contents, Pull requests, Workflows, Administration (it creates the repos), and Issues for GitHub Issues. |
 | GitLab PAT | `<gitlab>/-/user_settings/personal_access_tokens` | `api`, `write_repository` |
 | Anthropic API key | https://console.anthropic.com/settings/keys | also set a monthly spend limit there |
 | Team join code (workers) | the team server's **Team** page, "Add worker" | — |
@@ -108,7 +109,13 @@ The installer prints a link like `http://127.0.0.1:PORT/?t=...`. **Ask the perso
 | ngrok authtoken | https://dashboard.ngrok.com/get-started/your-authtoken | a reserved domain keeps the URL stable |
 | Owner password (optional) | — | 12+ characters; stored only as a hash. Lets the owner sign in without Google or Microsoft |
 
-Wait for the installer to finish. It writes `agentic.yaml` (the answers, no secrets) and `.env` (secrets, readable only by them), reports on the toolchains, starts the containers, and runs its checks: tokens, the engine's health, reading a story, adding and removing a label on a story that is not tagged `autobuild` (only in a project the agents work on; skipped while there are none), and reaching the code host. A WARNING is not a failure: it names a project to fix (for example a Jira space without the Labels field).
+Wait for the installer to finish. It writes `agentic.yaml` (the answers, no secrets) and `.env` (secrets, readable only by them), reports on the toolchains, starts the containers, and runs its checks. They only read, and nothing is created or changed:
+- each token is accepted (GitHub: and it can see the repo owner);
+- the engine is healthy;
+- the tracker lists its projects and a story can be read;
+- the code host answers.
+
+**Don't create a test project, repo or story yourself either.** A WARNING is not a failure: it names something to fix later. To also test writing a label, `node agentic.mjs verify --write` adds and removes one on a story in a project the agents work on.
 
 If a check fails, read the message to the person and help fix it; then run `node agentic.mjs verify`.
 
@@ -146,9 +153,16 @@ Calling it again always picks up where it stopped, for any staff user. Other cas
 
 Spaces the agents use carry a hidden marker (space property `tonka.agentic`). If the agents' Jira account can't delete a space, `delete_project` removes it only from the agents. A space admin can move the space to the trash, but only a Jira admin can empty it; Jira deletes trashed spaces after 60 days.
 
-## 7. Try it
+## 7. Ready for the first project
 
-Have them create a small story in the tracker, tag it `autobuild`, and trigger it the way they chose in question 6. Progress shows on the story (tags and comments) and on the dashboard (`<public url>`, or http://127.0.0.1:3000 on this machine).
+When the checks pass, tell them: **"Your <name> Tonka Agentic System is set up and ready for its first project."** Don't create anything yourself. Then ask: **"Would you like to create a demo project now?"**
+
+If yes, tell them how (they do it, in Claude):
+1. Connect Claude to the system, if they haven't yet (step 6). Without a public URL, in Claude Code: `claude mcp add --transport http agentic http://localhost:3000/claude`, then `/mcp` to sign in.
+2. Say **"build a demo project"**. Claude runs the demo playbook: a few questions, one at a time, a summary to confirm, and nothing is created before they say yes.
+3. The agents set it up and report progress on the dashboard and on the first story. "Delete the demo project <name>" removes it completely afterwards.
+
+For a real project, they say **"create a new project called <name>"**. Only stories tagged `autobuild` are worked on.
 
 ## Changing or removing it
 
