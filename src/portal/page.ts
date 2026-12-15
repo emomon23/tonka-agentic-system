@@ -169,6 +169,8 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
   function adoLink(s) {
     if (s.docUrl) return s.docUrl;
     if (!s.workItemId || !state) return '';
+    // Jira, GitHub Issues and other trackers: the engine looks the story's page up.
+    if (/^[a-z]+:/.test(s.projectId || '') || !state.org) return '/open/' + encodeURIComponent(s.projectId) + '/' + s.workItemId;
     return 'https://dev.azure.com/' + encodeURIComponent(state.org) + '/' + encodeURIComponent(s.project) + '/_workitems/edit/' + s.workItemId;
   }
   function deployCell(s) {
@@ -304,7 +306,7 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
     f('Pull request', s.prUrl ? '<a href="' + esc(s.prUrl) + '" target="_blank" rel="noopener">open</a>' : '');
     f('App', s.appUrl ? '<a href="' + esc(s.appUrl) + '" target="_blank" rel="noopener">' + esc(s.appUrl) + '</a>' : '');
     f('Commits', s.commits.length ? String(s.commits.length) : '');
-    f('Story', s.workItemId ? '<a href="' + esc(adoLink(s)) + '" target="_blank" rel="noopener">Azure DevOps #' + s.workItemId + '</a>' : '');
+    f('Story', s.workItemId ? '<a href="' + esc(adoLink(s)) + '" target="_blank" rel="noopener">' + (s.docUrl || /^[a-z]+:/.test(s.projectId || '') || !state.org ? '' : 'Azure DevOps ') + '#' + s.workItemId + '</a>' : '');
 
     var html = '<div class="panel"><div class="facts">' + facts.join('') + '</div>';
     if (s.error) html += '<div><h3>' + (s.status === 'needs-info' ? 'Waiting for information' : s.status === 'waiting' ? 'Waiting for other stories' : 'Error') + '</h3><div class="errbox">' + esc(s.error) + '</div></div>';

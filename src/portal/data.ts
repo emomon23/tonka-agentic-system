@@ -101,10 +101,17 @@ export class PortalData {
     private readonly db: DatabaseSync,
     private readonly registry: Registry,
     // For titles of stories we only know from the queue.
-    private readonly ado?: Pick<Tracker, 'getStories'>,
+    private readonly ado?: Pick<Tracker, 'getStories' | 'getStory'>,
     // For the "Open site" link: <slug>.<appsDomain> for apps hosted on this box.
     private readonly appsDomain?: string,
   ) {}
+
+  // A story's own page in its tracker (Jira, GitHub Issues, ...): the dashboard links here
+  // through /open/..., so it needs no tracker details of its own.
+  async storyUrl(workItemId: number): Promise<string | null> {
+    const s = await this.ado?.getStory(workItemId).catch(() => null)
+    return s?.url && /^https:\/\//.test(s.url) ? s.url : null
+  }
 
   // The project's public site, from its .agents/project.yaml: local hosting -> its hostname
   // (or <slug>.<appsDomain>); other hosting -> a `url` in the hosting block, if there is one.

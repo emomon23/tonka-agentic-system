@@ -18,7 +18,7 @@ const OWNER = 'jordan@example.com'
 const JESSY = 'jessy@client.example'
 const BASE = 'https://agents.example.com'
 
-function setup(team?: PortalDeps['team'], password?: PortalDeps['password']) {
+function setup(team?: PortalDeps['team'], password?: PortalDeps['password'], baseUrl = BASE) {
   const db = openDb(':memory:')
   const store = new ConnectorStore(db)
   store.ensureOwner(OWNER)
@@ -86,8 +86,8 @@ function setup(team?: PortalDeps['team'], password?: PortalDeps['password']) {
     portalHome: true,
     extend: (a) => {
       const providers = { google: { clientId: 'gid', clientSecret: 'gs' } }
-      registerConnector(a, { store, tools, log: silentLog, baseUrl: BASE, providers, exchange: async () => signedInAs, password })
-      registerPortal(a, { store, tools, data, registry, log: silentLog, baseUrl: BASE, adoOrg: 'contoso', providers, team, password })
+      registerConnector(a, { store, tools, log: silentLog, baseUrl, providers, exchange: async () => signedInAs, password })
+      registerPortal(a, { store, tools, data, registry, log: silentLog, baseUrl, adoOrg: 'contoso', providers, team, password })
     },
   })
   const signIn = async (email: string) => {
@@ -345,5 +345,30 @@ describe('owner password sign-in', () => {
     expect((await t.app.inject({ url: '/' })).body).not.toContain('/login/password')
     const r = await t.app.inject({ method: 'POST', url: '/login/password', headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: 'email=a&password=b' })
     expect(r.statusCode).toBe(401)
+  })
+})
+
+describe('portal: story links and local sign-in', () => {
+  it('opens a story in its own tracker (Jira, GitHub Issues), only for people who can see it', async () => {
+    const t = setup()
+    t.data.storyUrl = async (id) => (id === 11 ? 'https://acme.atlassian.net/browse/MEATA-1' : null)
+    expect((await t.app.inject({ url: '/open/p-yy/11' })).headers.location).toBe('/') // not signed in
+    const cookie = t.cookieOf(await t.signIn(OWNER))
+    const r = await t.app.inject({ url: '/open/p-yy/11', headers: { cookie } })
+    expect(r.statusCode).toBe(302)
+    expect(r.headers.location).toBe('https://acme.atlassian.net/browse/MEATA-1')
+    expect((await t.app.inject({ url: '/open/p-erp/999', headers: { cookie } })).statusCode).toBe(404)
+    // The page sends non-ADO stories through /open instead of building an Azure DevOps link.
+    expect((await t.app.inject({ url: '/', headers: { cookie } })).body).toContain("'/open/'")
+  })
+
+  it('sends a browser on 127.0.0.1 to the configured localhost address, where its sign-in cookies live', async () => {
+    const t = setup(undefined, undefined, 'http://localhost:3000')
+    const page = await t.app.inject({ url: '/', headers: { host: '127.0.0.1:3000', accept: 'text/html' } })
+    expect(page.statusCode).toBe(302)
+    expect(page.headers.location).toBe('http://localhost:3000/')
+    // Scripts and API calls (the installer's checks) are not redirected.
+    expect((await t.app.inject({ url: '/health', headers: { host: '127.0.0.1:3000' } })).statusCode).toBe(200)
+    expect((await t.app.inject({ url: '/', headers: { host: 'localhost:3000', accept: 'text/html' } })).statusCode).toBe(200)
   })
 })

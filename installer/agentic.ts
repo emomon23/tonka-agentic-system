@@ -388,7 +388,7 @@ async function verify(dir: string, a?: Answers, write = false): Promise<void> {
     if (!bad) say(`\nYour ${title} is set up and ready for its first project.`)
     say('\nNext:')
     if (base) say(`  Dashboard: ${base}`)
-    else say(`  Dashboard: ${local} (only on this computer until a public URL is set)`)
+    else say(`  Dashboard: http://localhost:${env.ENGINE_PORT || '3000'} (only on this computer until a public URL is set)`)
     say(
       base
         ? `  Connect Claude: Settings > Connectors > Add custom connector, URL ${base}/claude (sign in as ${ans.ownerEmail ?? 'the owner'})`

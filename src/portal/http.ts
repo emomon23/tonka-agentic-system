@@ -66,9 +66,17 @@ export function registerPortal(app: FastifyInstance, d: PortalDeps): void {
     return ++h.n > 600
   }
 
-  // www → the bare domain, where the session cookie lives.
+  // www → the bare domain, where the session cookie lives. On this machine, 127.0.0.1 and
+  // localhost are the same place but different cookie sites: send people to the configured one
+  // (sign-in cookies and the password form's origin check use it).
+  const loopback = /^(localhost|127\.0\.0\.1)(:\d+)?$/
   app.addHook('onRequest', async (req, reply) => {
-    if (String(req.headers.host ?? '').toLowerCase() === `www.${host}`) return reply.redirect(`${base}${req.url}`, 301)
+    const h = String(req.headers.host ?? '').toLowerCase()
+    if (h === `www.${host}`) return reply.redirect(`${base}${req.url}`, 301)
+    const isPage = req.method === 'GET' && String(req.headers.accept ?? '').includes('text/html')
+    if (isPage && loopback.test(host) && loopback.test(h) && h !== host) {
+      return reply.redirect(`${base}${req.url}`, 302)
+    }
   })
 
   const signedIn = (req: FastifyRequest): User | undefined => {
@@ -95,7 +103,7 @@ export function registerPortal(app: FastifyInstance, d: PortalDeps): void {
     return page(
       '' + brand.product + '',
       `<h1>${brand.product}</h1>${message ? `<p><b>${escapeHtml(message)}</b></p>` : ''}` +
-        '<p>Builds and ships software from Azure DevOps stories. Sign in to see your projects and what the agents are doing. Access is by invitation only.</p>' +
+        '<p>Builds and ships software from your stories. Sign in to see your projects and what the agents are doing. Access is by invitation only.</p>' +
         (buttons || '<p>No sign-in method is configured yet.</p>') +
         '<p style="margin:20px 0 0;font-size:14px">To use it from Claude, add <code>' +
         `${escapeHtml(base)}/claude</code> as a custom connector. <a href="/privacy">Privacy</a></p>`,
@@ -193,6 +201,16 @@ export function registerPortal(app: FastifyInstance, d: PortalDeps): void {
       stories: d.data.stories(scope),
       now: Date.now(),
     }
+  })
+
+  // A story's page in its tracker (the dashboard's story links on Jira, GitHub Issues, ...).
+  app.get<{ Params: { projectId: string; id: string } }>('/open/:projectId/:id', async (req, reply) => {
+    const u = signedIn(req)
+    if (!u) return reply.redirect('/', 303)
+    const s = d.data.story(scopeOf(u), req.params.projectId, Number(req.params.id))
+    const url = s ? await d.data.storyUrl(s.workItemId) : null
+    if (!url) return html(reply, page('Not found', '<h1>Story not found</h1><p>It may have been deleted in the tracker. <a href="/">Back</a></p>'), 404)
+    return reply.redirect(url, 302)
   })
 
   app.get<{ Params: { projectId: string; id: string } }>('/api/story/:projectId/:id', async (req, reply) => {
