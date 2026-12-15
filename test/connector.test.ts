@@ -507,3 +507,42 @@ describe('OAuth + MCP over HTTP', () => {
     expect(refused.json()).toMatchObject({ error: 'invalid_grant', error_description: noAccess() })
   })
 })
+
+describe('work_on_story ("work on / execute / start / continue developing story N")', () => {
+  it('tags the story agent:start, clears what held it, and queues it for the orchestrator', async () => {
+    const kicked: string[] = []
+    const t = setup({ kickoff: async (pid, id) => void kicked.push(`${pid} #${id}`) })
+    await t.tools.createStory(OWNER, 'YachtYo', { title: 'Add ping', description: 'GET /api/ping' })
+    const tags = async () => String((await t.ado.raw.getWorkItem(1000))?.fields['System.Tags'])
+    await t.tools.stopStory(OWNER, 'YachtYo', 1000)
+    const r = await t.tools.workOnStory(OWNER, '#1000')
+    expect(r).toContain('Story #1000 "Add ping" in YachtYo is queued for the orchestrator: it goes to the architect next.')
+    expect(r).toContain('Cleared agent:stop')
+    expect(await tags()).toContain('agent:start')
+    expect(await tags()).not.toContain('agent:stop')
+    expect(kicked).toEqual(['p-yy #1000'])
+    expect(await t.tools.workOnStory(OWNER, '999999')).toContain('was not found')
+    // Someone without access to the project can't start its stories.
+    t.tools.registerUser(OWNER, JOE)
+    await expect(t.tools.workOnStory(JOE, '1000')).rejects.toThrow(NO_PROJECT_ACCESS)
+  })
+
+  it("a client's start waits for approval, like their other changes", async () => {
+    const kicked: number[] = []
+    const t = setup({ kickoff: async (_p, id) => void kicked.push(id) })
+    await t.tools.createStory(OWNER, 'YachtYo', { title: 'Add ping', description: 'x' })
+    t.tools.registerUser(OWNER, PAUL, 'client')
+    await t.tools.grantProject(OWNER, PAUL, 'YachtYo')
+    expect(await t.tools.workOnStory(PAUL, '1000')).toContain('will start once')
+    expect(String((await t.ado.raw.getWorkItem(1000))?.fields['System.Tags'])).toContain('agent:needs-approval')
+    expect(kicked).toEqual([])
+  })
+
+  it('on a manual-start install, create_project registers no webhooks and says how stories start', async () => {
+    const t = setup({ kickoff: async () => undefined, cfg: { org: 'contoso', publicBaseUrl: BASE, webhookSecret: 'secret-secret-secret', assignee: OWNER, appsDomain: 'example.com', ownerEmail: OWNER, manualStart: true } })
+    const r = await t.tools.createProject(OWNER, { name: 'Harbor Log', description: 'boats' })
+    expect(r).toContain('no webhooks: stories start when you say "work on story <number>"')
+    expect(r).not.toContain('Webhook check')
+    expect(t.ado.writes.filter((w) => /hook/i.test(w))).toEqual([])
+  })
+})

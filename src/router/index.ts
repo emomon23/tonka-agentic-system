@@ -38,6 +38,8 @@ export interface RouterDeps {
   // Whether a URL is a repo on one of the configured code hosts (GitHub, ADO Repos and
   // gitlab.com are recognised anyway).
   repoHostOwns?: (url: string) => boolean
+  // Intake "manual": stories begin only with agent:start (see decide).
+  manualStart?: boolean
   // Team mode (src/team): workers never set projects up (bootstrap, create-repo), and
   // each side only works the stories that are its own.
   team?: {
@@ -196,6 +198,6 @@ export async function route(workItemId: number, deps: RouterDeps): Promise<Route
     if (d.action !== 'none') return { kind: 'create-repo', workItemId, project, config }
     return { kind: 'orchestrate', workItemId, project, config, decision: d }
   }
-  const decision = decide(wi, config.trigger, effectiveTriggers(project.triggers, config.trigger))
+  const decision = decide(wi, config.trigger, effectiveTriggers(project.triggers, config.trigger), { manualStart: deps.manualStart })
   return { kind: 'orchestrate', workItemId, project, config, decision }
 }

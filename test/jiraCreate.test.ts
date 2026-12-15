@@ -292,3 +292,17 @@ describe('tool text on Jira', () => {
     expect(tools.list_projects!.description).toContain('Jira spaces')
   })
 })
+
+describe('work_on_story on Jira', () => {
+  it('finds the story by its Jira key', async () => {
+    const t = setup()
+    t.handMade('Harbor Log', 'HL')
+    await t.tools.createProject(OWNER, { ...ARGS, jiraSpaceKey: 'HL' })
+    const jira = (t.tools as unknown as { d: { ado: Tracker } }).d.ado
+    const { id } = await jira.createStory('Harbor Log', { kind: 'story', title: 'Boat list', tags: ['autobuild'] })
+    const key = [...t.j.issues.values()].find((i) => i.fields.summary === 'Boat list')!.key
+    const r = await t.tools.workOnStory(OWNER, key)
+    expect(r).toContain(`Story #${id} "Boat list" in Harbor Log is queued`)
+    expect([...t.j.issues.values()].find((i) => i.key === key)!.fields.labels).toContain('agent:start')
+  })
+})

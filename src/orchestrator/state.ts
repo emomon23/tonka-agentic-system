@@ -24,6 +24,9 @@ export const TAGS = {
   needsApproval: 'agent:needs-approval',
   // The architect split this story into smaller stories; it is not built itself.
   split: 'agent:split',
+  // Someone said "work on story N" (connector work_on_story, the dashboard, or by hand):
+  // the story runs now, whatever the project's triggers and its state.
+  start: 'agent:start',
 } as const
 
 export type StageAction = 'architect' | 'build' | 'qa'
@@ -47,16 +50,31 @@ export function storyFacts(s: Story) {
 
 // `gates` are the project's triggers (src/project/triggers.ts). Without them (or with the
 // defaults) this is the original single gate: tag + state (+ optional assignee) for every stage.
-export function decide(wi: Story, trigger: Trigger, gates?: ProjectTriggers): Decision {
+// manualStart: the install starts stories only when told (intake "manual"): a story that
+// hasn't begun runs only with agent:start. Stories already under way carry on.
+export function decide(wi: Story, trigger: Trigger, gates?: ProjectTriggers, o: { manualStart?: boolean } = {}): Decision {
   const f = storyFacts(wi)
   const none = (reason: string): Decision => ({ action: 'none', reason })
   const g = gates ?? effectiveTriggers(null, trigger)
   const legacy = isDefaultTriggers(g)
+  const started = hasTag(f.tags, TAGS.start)
 
   if (f.kind !== 'story') return none(`work item type is "${f.type}", not a story`)
   if (hasTag(f.tags, TAGS.stop)) return none('agent:stop (kill switch)')
   if (hasTag(f.tags, TAGS.needsApproval)) return none('waiting for approval (agent:needs-approval)')
   if (!hasTag(f.tags, trigger.tag)) return none(`no "${trigger.tag}" tag`)
+  const begun = [TAGS.architected, TAGS.building, TAGS.qa, TAGS.shipped].some((t) => hasTag(f.tags, t))
+  if (o.manualStart && !started && !begun) return none('manual start: waiting for "work on story" (agent:start)')
+  if (started) {
+    // An explicit start: the triggers and the story's state don't hold it back.
+    if (hasTag(f.tags, TAGS.shipped)) return none('already shipped')
+    if (hasTag(f.tags, TAGS.blocked)) return none('blocked; waiting for a human')
+    if (hasTag(f.tags, TAGS.needsInfo)) return none('needs info; waiting for a human')
+    if (hasTag(f.tags, TAGS.qa)) return { action: 'qa', reason: 'started by hand: QA / fix loop' }
+    if (hasTag(f.tags, TAGS.building)) return { action: 'build', reason: 'started by hand: implementers' }
+    if (hasTag(f.tags, TAGS.architected)) return { action: 'build', reason: 'started by hand: architected, start implementers' }
+    return { action: 'architect', reason: 'started by hand' }
+  }
   const state = f.state.toLowerCase()
   const isActive = state === trigger.state.toLowerCase()
   if (legacy) {
@@ -103,6 +121,6 @@ export function decide(wi: Story, trigger: Trigger, gates?: ProjectTriggers): De
 
 // Whether the dev/QA agents may start on an architected story.
 export function buildGateOpen(wi: Story, trigger: Pick<Trigger, 'state'>, g: ProjectTriggers): boolean {
-  if (g.build.on === 'after-architect') return true
+  if (g.build.on === 'after-architect' || hasTag(wi.tags, TAGS.start)) return true
   return wi.state.toLowerCase() === trigger.state.toLowerCase()
 }

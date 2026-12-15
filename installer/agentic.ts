@@ -38,6 +38,8 @@ import {
   type SecretSpec,
   systemTitle,
   folderMoves,
+  SKILL_NAME,
+  skillFor,
 } from './lib.ts'
 import { IMAGE_DIGESTS, INSTALLER_VERSION, releaseCompose, stackFiles } from './embedded.ts'
 import { collectSecretsViaWeb } from './secrets-form.ts'
@@ -46,7 +48,7 @@ const say = (s = '') => process.stdout.write(s + '\n')
 const tty = !!process.stdin.isTTY && !!process.stdout.isTTY
 
 function help(): void {
-  say('agentic setup | verify | uninstall\n')
+  say('agentic setup | verify | skill | uninstall\n')
   say('Setup flags (each skips its question):')
   for (const q of QUESTIONS) say(`  --${q.flag.padEnd(18)} ${q.text}${q.choices ? '' : ''}`)
   say('  --dir <folder>       the engine checkout (default: this one)')
@@ -57,6 +59,8 @@ function help(): void {
   say('  --adopt              update a .env that setup did not write (keeps every other line)')
   say('\nverify checks every token and the engine without changing anything; verify --write also')
   say('adds and removes a label on one story in a project the agents work on.')
+  say('\nskill installs the Claude Code skill that sends "work on story N" to this system (setup does it too).')
+  say('On another machine: node agentic.mjs skill --public-url https://agents.example.com --system-name BCBC')
   say('\nSecrets: set ADO_PAT, JIRA_API_TOKEN, GITHUB_TOKEN, GITLAB_TOKEN, ANTHROPIC_API_KEY, TEAM_JOIN_CODE,')
   say('TUNNEL_TOKEN, NGROK_AUTHTOKEN or OWNER_PASSWORD in the environment to skip their prompts.')
 }
@@ -285,6 +289,15 @@ function moveFoldersToVolumes(dir: string, a: Answers, existing: Record<string, 
   }
 }
 
+// Writes the Claude Code skill to ~/.claude/skills/<name>/SKILL.md (see skillFor).
+function installSkill(title: string, connectorUrl: string): string {
+  const dirPath = join(homedir(), '.claude', 'skills', SKILL_NAME)
+  mkdirSync(dirPath, { recursive: true })
+  const file = join(dirPath, 'SKILL.md')
+  writeFileSync(file, skillFor(title, connectorUrl))
+  return file
+}
+
 async function waitHealthy(url: string, ms = 180_000): Promise<boolean> {
   const end = Date.now() + ms
   while (Date.now() < end) {
@@ -397,6 +410,14 @@ async function verify(dir: string, a?: Answers, write = false): Promise<void> {
     say('  Try it with a demo: in Claude, say "build a demo project". It asks a few questions, creates nothing until you confirm,')
     say('  and "delete the demo project <name>" removes it completely afterwards.')
     say('  Or start a real one: say "create a new project called <name>".')
+    try {
+      const file = installSkill(title, `${base ?? `http://localhost:${env.ENGINE_PORT || '3000'}`}/claude`)
+      say(`  Claude Code skill installed (${file}): "work on story N", "execute story N", "start story N" and`)
+      say('  "continue developing story N" send that story to the agents. For another machine: node agentic.mjs skill')
+    } catch (e) {
+      say(`  Could not install the Claude Code skill (${(e as Error).message}); run: node agentic.mjs skill`)
+    }
+    if (env.MANUAL_START === 'true') say('  Manual start: nothing starts on its own. Tell Claude "work on story N" to start a story.')
     if (ans.intake === 'webhooks') say(`  Webhooks: point your tracker's service hook at ${base ?? '<public url>'}/webhook${ans.tracker === 'jira' ? '/jira' : ans.tracker === 'github-issues' ? '/github' : ''} (see SETUP.md, step 5)`)
   } else say(`\nThis worker reports to ${ans.teamServerUrl}/team.`)
   if (bad) process.exitCode = 1
@@ -432,8 +453,17 @@ async function main(): Promise<void> {
   }
   if (command === 'setup') return setup(flags, bools, dir)
   if (command === 'verify') return verify(dir, undefined, bools.has('write'))
+  if (command === 'skill') {
+    // On this machine (install folder) or another one: --public-url and --system-name say which system.
+    const env = existsSync(join(dir, '.env')) ? parseEnv(readFileSync(join(dir, '.env'), 'utf8')) : {}
+    const name = flags['system-name']?.trim()
+    const title = name ? `${name} Tonka Agentic System` : env.PRODUCT_NAME || 'Tonka Agentic System'
+    const url = (flags['public-url']?.trim() || env.PUBLIC_BASE_URL || `http://localhost:${env.ENGINE_PORT || '3000'}`).replace(/\/+$/, '')
+    say(`Installed ${installSkill(title, `${url}/claude`)}`)
+    return
+  }
   if (command === 'uninstall') return uninstall(dir, bools)
-  throw new Error(`unknown command "${command}" (setup, verify, uninstall)`)
+  throw new Error(`unknown command "${command}" (setup, verify, skill, uninstall)`)
 }
 
 main().catch((e) => {

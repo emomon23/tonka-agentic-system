@@ -46,6 +46,13 @@ export function combineTrackers(fallback: Tracker, routed: RoutedTracker[], forN
     addPredecessor: (id, predecessorId) => byId(id).addPredecessor(id, predecessorId),
     listProjects: async () => (await Promise.all(all.map(safeList))).flat(),
     getProject: async (nameOrId) => (await byProject(nameOrId)).getProject(nameOrId),
+    async findStory(ref) {
+      for (const t of all) {
+        const s = await t.findStory?.(ref).catch(() => null)
+        if (s) return s
+      }
+      return null
+    },
     createProject: (name, description) => forNewProjects.createProject(name, description),
     deleteProject: async (id) => (await byProject(id)).deleteProject(id),
     registerWebhook: async (projectId, event, url, headers) => (await byProject(projectId)).registerWebhook(projectId, event, url, headers),

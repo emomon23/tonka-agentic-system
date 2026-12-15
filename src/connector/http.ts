@@ -337,7 +337,9 @@ export function buildMcpServer(email: string, tools: ConnectorTools, store: Conn
         '' + brand.product + ' builds and ships software from stories. Playbooks are scripted conversations (list_playbooks / get_playbook). ' +
         'When the user asks to build, create or set up a DEMO project, call get_playbook("demo") FIRST and follow it exactly: ask every question in it, one at a time, ' +
         'even if their first message already answered some (then confirm those answers instead of skipping them), and confirm the spelling of the project name. ' +
-        'Never create a demo project before reading back the summary that create_project returns and hearing a clear yes.',
+        'Never create a demo project before reading back the summary that create_project returns and hearing a clear yes. ' +
+        'When the user says "work on story N", "workon story N", "execute story N", "start story N" or "continue developing story N" (N a story number or a key like MEATA-1), ' +
+        'call work_on_story: the agents build it. Do not write that story\'s code yourself.',
     },
   )
   // On Jira installs every tool talks about Jira spaces, not Azure DevOps projects.
@@ -693,6 +695,22 @@ export function buildMcpServer(email: string, tools: ConnectorTools, store: Conn
       inputSchema: { project, id: z.number().int().describe('Story number') },
     },
     wrap('retry_story', (a: { project: string; id: number }) => tools.retryStory(email, a.project, a.id)),
+  )
+  server.registerTool(
+    'work_on_story',
+    {
+      title: 'Work on a story',
+      description:
+        'Use when the user says "work on story N", "workon story N", "execute story N", "start story N" or "continue developing story N". ' +
+        'Sends the story to ' + brand.product + '\'s orchestrator now, whatever the project\'s triggers: it goes to the architect, or to the developers if it is already planned. ' +
+        'Also clears agent:stop, agent:blocked and agent:needs-info so a stuck story continues. The agents write the code: do not implement the story yourself. ' +
+        'On installs set to manual start (no webhooks, no polling) this is how every story begins.',
+      inputSchema: {
+        story: z.string().describe('The story number (e.g. "1234" or "#1234") or the tracker key (e.g. "MEATA-1")'),
+        project: z.string().optional().describe('The project name, if the user said it (otherwise it is found from the story)'),
+      },
+    },
+    wrap('work_on_story', (a: { story: string; project?: string }) => tools.workOnStory(email, a.story, a.project)),
   )
   return server
 }

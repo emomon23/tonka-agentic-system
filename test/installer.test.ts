@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { DEFAULTS, folderMoves, INSTALL_GITIGNORE, applicable, installEnv, layoutOf, servicesFor, envFor, mergeEnv, parseAnswer, parseArgs, parseEnv, parseYaml, QUESTIONS, secretsFor, testSecret, yamlFor, type Answers } from '../installer/lib.js'
+import { DEFAULTS, folderMoves, INSTALL_GITIGNORE, SKILL_NAME, skillFor, applicable, installEnv, layoutOf, servicesFor, envFor, mergeEnv, parseAnswer, parseArgs, parseEnv, parseYaml, QUESTIONS, secretsFor, testSecret, yamlFor, type Answers } from '../installer/lib.js'
 import { collectSecretsViaWeb, formHtml } from '../installer/secrets-form.js'
 import { loadConfig } from '../src/config.js'
 import { parseStoredTriggers } from '../src/project/triggers.js'
@@ -132,6 +132,22 @@ describe('installer', () => {
     ])
     // Already on volumes (no database in ./data): nothing to move.
     expect(folderMoves('/inst', { PROJECTS_HOST_DIR: '/srv/projects' }, (p) => p === '/srv/projects', j)).toEqual([])
+  })
+
+  it('offers manual start: no polling, no webhooks, stories start when told', () => {
+    const q = QUESTIONS.find((x) => x.key === 'intake')!
+    expect(parseAnswer(q, 'manual')).toBe('manual')
+    const env = envFor({ ...jira, intake: 'manual' }, { JIRA_API_TOKEN: 'jt', GITLAB_TOKEN: 'gt', ANTHROPIC_API_KEY: 'ak' })
+    expect(env).toMatchObject({ RECONCILE_INTERVAL_SEC: '0', MANUAL_START: 'true' })
+    expect(loadConfig({ ...env, PROJECTS_DIR: '/work/projects' })).toMatchObject({ MANUAL_START: true, RECONCILE_INTERVAL_SEC: 0 })
+    expect(envFor({ ...jira, intake: 'polling' }, {})).toMatchObject({ RECONCILE_INTERVAL_SEC: '60', MANUAL_START: 'false' })
+  })
+
+  it('writes a Claude Code skill that sends "work on story N" to this system', () => {
+    const md = skillFor('BCBC Tonka Agentic System', 'https://agents.bcbc.org/claude')
+    expect(md).toMatch(new RegExp(`^---\\nname: ${SKILL_NAME}\\ndescription: `))
+    for (const p of ['work on story N', 'workon story N', 'execute story N', 'start story N', 'continue developing story N', 'work_on_story', "Don't write the story's code yourself", 'claude mcp add --transport http agentic https://agents.bcbc.org/claude'])
+      expect(md).toContain(p)
   })
 
   it('takes secrets through a one-time local form that needs its token and rejects bad values', async () => {

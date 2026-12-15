@@ -291,6 +291,7 @@ async function main() {
       appsDomain: cfg.APPS_DOMAIN,
       ownerEmail: cfg.OWNER_EMAIL ?? '',
       githubOwner: cfg.GITHUB_OWNER,
+      manualStart: cfg.MANUAL_START,
     },
     controls: {
       isPaused: (id) => isProjectPaused(db, id),
@@ -447,6 +448,7 @@ async function main() {
       onTitle: (id, title) => rememberTitle(db, id, title),
       pendingTriggers: (id) => store.projectMeta(id)?.pendingTriggers,
       repoHostOwns: (url) => codeHost.owns(url),
+      manualStart: cfg.MANUAL_START,
       team: team ? { bootstrap: team.role === 'server', accept: (s, a) => team!.accept(s, a) } : undefined,
     },
     team,

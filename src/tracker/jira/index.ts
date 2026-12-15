@@ -238,6 +238,11 @@ export function createJiraTracker(opts: JiraTrackerOptions): JiraTracker {
       if (a && b) await api.linkIssues('Blocks', a, b).catch(() => undefined)
     },
 
+    async findStory(ref) {
+      if (!/^[A-Z][A-Z0-9_]*-\d+$/i.test(ref.trim())) return null
+      const issue = await api.getIssue(ref.trim().toUpperCase())
+      return issue ? toStory(issue) : null
+    },
     listProjects: async (): Promise<TrackerProject[]> => (await loadProjects(true)).map((p) => ({ id: pid(p), name: p.name })),
     async getProject(nameOrId) {
       const p = await findProject(nameOrId)

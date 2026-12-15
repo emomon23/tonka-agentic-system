@@ -176,3 +176,26 @@ describe('connector: set_project_triggers and create_story', () => {
     expect((await t.ado.raw.getWorkItem(1000))?.fields).toMatchObject({ 'System.State': 'Active', 'System.AssignedTo': OWNER })
   })
 })
+
+describe('starting a story by hand (agent:start) and manual-start installs', () => {
+  const s = (tags: string, state = 'New') => asStory(story(1, { 'System.Tags': tags, 'System.State': state }))
+  it('an explicit start runs the story whatever the triggers and its state, routed by where it stands', () => {
+    const g = T({ on: 'on-assignment', assignee: 'Jordan' }, 'on-active')
+    expect(decide(s('autobuild'), trigger, g).action).toBe('none')
+    expect(decide(s('autobuild; agent:start'), trigger, g)).toMatchObject({ action: 'architect', reason: 'started by hand' })
+    expect(decide(s('autobuild; agent:start; agent:architected'), trigger, g).action).toBe('build')
+    expect(decide(s('autobuild; agent:start; agent:qa'), trigger, g).action).toBe('qa')
+    expect(decide(s('autobuild; agent:start; agent:shipped'), trigger, g).action).toBe('none')
+    expect(decide(s('autobuild; agent:start; agent:stop'), trigger, g).action).toBe('none') // the kill switch still wins
+    // The build gate ("set Active") opens for a story started by hand.
+    expect(buildGateOpen(s('autobuild; agent:start; agent:architected'), trigger, g)).toBe(true)
+    expect(buildGateOpen(s('autobuild; agent:architected'), trigger, g)).toBe(false)
+  })
+  it('manual start: an autobuild story waits for agent:start; stories already under way carry on', () => {
+    const g = T({ on: 'on-save' })
+    expect(decide(s('autobuild', 'Active'), trigger, g, { manualStart: true })).toMatchObject({ action: 'none', reason: expect.stringContaining('manual start') })
+    expect(decide(s('autobuild; agent:start'), trigger, g, { manualStart: true }).action).toBe('architect')
+    expect(decide(s('autobuild; agent:building', 'Active'), trigger, g, { manualStart: true }).action).toBe('build')
+    expect(decide(s('autobuild', 'Active'), trigger, g).action).toBe('architect') // without manual start, as before
+  })
+})

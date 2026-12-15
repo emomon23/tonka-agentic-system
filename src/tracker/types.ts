@@ -95,6 +95,8 @@ export interface Tracker {
   // Projects
   listProjects(): Promise<TrackerProject[]>
   getProject(nameOrId: string): Promise<TrackerProject | null>
+  // A story by the tracker's own reference (e.g. a Jira key "MEATA-1"); optional.
+  findStory?(ref: string): Promise<Story | null>
   createProject(name: string, description: string): Promise<TrackerProject>
   deleteProject(id: string): Promise<void>
   registerWebhook(projectId: string, event: WebhookEvent, url: string, headers: string): Promise<void>

@@ -6,7 +6,7 @@ export const ROLES = ['standalone', 'server', 'worker'] as const
 export const TRACKERS = ['ado', 'jira', 'github-issues', 'gdrive'] as const
 export const CODE_HOSTS = ['github', 'ado-repos', 'gitlab'] as const
 export const TUNNELS = ['cloudflared', 'ngrok', 'none'] as const
-export const INTAKES = ['webhooks', 'polling'] as const
+export const INTAKES = ['webhooks', 'polling', 'manual'] as const
 export const ARCHITECT = ['on-active', 'on-save', 'on-assignment'] as const
 export const BUILD = ['after-architect', 'on-active'] as const
 export const MERGES = ['pr', 'auto'] as const
@@ -98,7 +98,7 @@ export const QUESTIONS: Question[] = [
   { key: 'publicUrl', flag: 'public-url', text: 'Public URL of this server (https://agents.example.com); empty if nothing outside reaches it', when: notWorker },
   { key: 'appsDomain', flag: 'apps-domain', text: 'Domain for apps hosted here (each app at <slug>.<domain>)', when: notWorker },
   { key: 'tunnel', flag: 'tunnel', text: 'How does the internet reach this server? cloudflared, ngrok, none (your own domain/proxy, or polling only)', choices: TUNNELS, when: notWorker },
-  { key: 'intake', flag: 'intake', text: 'How does work arrive? webhooks (needs a public URL) or polling (every 60s, works anywhere)', choices: INTAKES, when: notWorker },
+  { key: 'intake', flag: 'intake', text: 'How does work arrive? webhooks (the tracker calls in; needs a public URL), polling (checks every 60s, works anywhere), or manual (no webhooks, no polling: a story starts when you tell Claude "work on story N")', choices: INTAKES, when: notWorker },
   { key: 'architect', flag: 'architect', text: 'What starts the architect? on-active, on-save, on-assignment', choices: ARCHITECT },
   { key: 'assignee', flag: 'assignee', text: 'Only stories assigned to (name or email; empty = anyone)', when: (a) => a.architect === 'on-assignment' },
   { key: 'build', flag: 'build', text: 'What starts the developers? after-architect, on-active', choices: BUILD },
@@ -136,6 +136,38 @@ export function parseAnswer(q: Question, raw: string): Answers[keyof Answers] | 
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) throw new Error(`${q.flag} must be an email address`)
   }
   return v.replace(/\/+$/, '')
+}
+
+// ---- the Claude Code skill ----------------------------------------------------------------
+// Installed on the machine (and on any machine that should drive this system) so that
+// "work on story N", "execute story N", ... make Claude use the system's work_on_story tool
+// instead of writing the code itself.
+export const SKILL_NAME = 'tonka-agentic-stories'
+
+export function skillFor(title: string, connectorUrl: string): string {
+  return `---
+name: ${SKILL_NAME}
+description: Use when the user says "work on story N", "workon story N", "execute story N", "start story N" or "continue developing story N" (N a story number like 1234 or a key like MEATA-1). Those stories are built by the ${title}, not by you - send them to it with its connector's work_on_story tool.
+---
+
+# Stories are built by the ${title}
+
+When the user says **work on story N**, **workon story N**, **execute story N**, **start story N** or **continue developing story N**:
+
+1. Call the \`work_on_story\` tool of the ${title} connector with \`story\` = N (a number like \`1234\`, or a key like \`MEATA-1\`), and \`project\` if the user named one.
+   It sends the story to the system's orchestrator, which routes it to the architect agent, or to the developer agents if the story is already planned. It also clears \`agent:stop\`, \`agent:blocked\` and \`agent:needs-info\`, so a stuck story continues.
+2. Tell the user what it answered, in a sentence or two.
+3. **Don't write the story's code yourself**, don't create branches for it, and don't run its tests. The agents do that.
+4. For progress, use \`get_story\` or \`project_status\` (same connector), or the dashboard.
+
+If the connector's tools aren't available, it isn't connected in this Claude. Tell the user, and give them this to run:
+
+\`\`\`
+claude mcp add --transport http agentic ${connectorUrl}
+\`\`\`
+
+Then \`/mcp\` to sign in. If the story is waiting for answers (\`agent:needs-info\`), add them first with \`answer_story\`, then call \`work_on_story\` again.
+`
 }
 
 // ---- moving pre-0.6.3 folders into Docker volumes ---------------------------------------
@@ -308,7 +340,8 @@ export function envFor(a: Answers, secrets: Record<string, string>, existing: Re
     WEBHOOK_SECRET: gen('WEBHOOK_SECRET'),
     ADMIN_TOKEN: gen('ADMIN_TOKEN'),
     HOST_RUNNER_TOKEN: gen('HOST_RUNNER_TOKEN'),
-    RECONCILE_INTERVAL_SEC: a.role === 'worker' || a.intake === 'polling' ? '60' : '300',
+    RECONCILE_INTERVAL_SEC: a.role === 'worker' || a.intake === 'polling' ? '60' : a.intake === 'manual' ? '0' : '300',
+    MANUAL_START: a.role !== 'worker' && a.intake === 'manual' ? 'true' : 'false',
     NEW_PROJECT_MERGE: a.merge,
     NEW_PROJECT_STAGING: a.deploy === 'staging' ? 'true' : 'false',
     NEW_PROJECT_TRIGGERS: TRIGGER_JSON(a),

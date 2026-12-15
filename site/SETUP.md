@@ -72,6 +72,7 @@ Ask these one at a time, in this order, and keep the answers for step 4. Skip a 
 5. *(not for workers)* **How does work arrive?**
    - `webhooks`: instant, but needs a public HTTPS address and admin rights in the tracker. Then: **how does the internet reach this machine?** `cloudflared` (Cloudflare Tunnel, free, needs a domain on Cloudflare), `ngrok` (quickest), or `none` (they already have a domain and proxy). Ask for the **public URL** and a **domain for apps** hosted here (each app at `<app>.<domain>`).
    - `polling` [default]: checks every 60 seconds and works anywhere, even without a public address.
+   - `manual`: no webhooks and no polling. Nothing starts on its own, even with the `autobuild` tag: a story starts when they tell Claude **"work on story N"** (or "execute / start / continue developing story N"). The orchestrator then sends it to the architect, or to the developers if it's already planned.
    - Team workers always poll.
 6. **What starts the architect agent** (it turns a story into tasks)? `on-active` (the story is set Active) [default], `on-save` (a new story is saved), or `on-assignment` (assigned to anyone, or to a named person: ask who).
 7. **What starts the developer agents?** `after-architect` (right after the architect saves the tasks) [default], or `on-active` (when someone sets the story Active).
@@ -163,6 +164,11 @@ If yes, tell them how (they do it, in Claude):
 3. The agents set it up and report progress on the dashboard and on the first story. "Delete the demo project <name>" removes it completely afterwards.
 
 For a real project, they say **"create a new project called <name>"**. Only stories tagged `autobuild` are worked on.
+
+**Starting a story by hand, and the Claude Code skill.**
+- Saying **"work on story N"**, "workon story N", "execute story N", "start story N" or "continue developing story N" (N a number, or a key like MEATA-1) sends that story to the system's orchestrator right away, whatever the triggers. With `manual` intake, that's how every story starts.
+- The installer puts a Claude Code skill on this machine (`~/.claude/skills/tonka-agentic-stories/SKILL.md`), so Claude knows those phrases mean the agents build the story. Claude shouldn't code it itself. Check that the file is there, and if not, run `node agentic.mjs skill`.
+- For other machines that should drive this system (developer laptops), download `agentic.mjs` there and run `node agentic.mjs skill --public-url <public url> --system-name <name>`. Then connect Claude to `<public url>/claude`.
 
 ## Changing or removing it
 

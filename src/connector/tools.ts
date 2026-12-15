@@ -54,7 +54,17 @@ export interface ConnectorDeps {
   createRepo: (name: string, description: string) => Promise<string> // returns the https URL
   repoUrlFor?: (name: string) => string // the URL a new repo would get (for summaries)
   unregister: (adoProjectId: string) => void
-  cfg: { org: string; publicBaseUrl: string; webhookSecret: string; assignee?: string; appsDomain: string; ownerEmail: string; githubOwner?: string }
+  cfg: {
+    org: string
+    publicBaseUrl: string
+    webhookSecret: string
+    assignee?: string
+    appsDomain: string
+    ownerEmail: string
+    githubOwner?: string
+    // Intake "manual": no webhooks are registered; stories start with work_on_story.
+    manualStart?: boolean
+  }
   controls: AgentControls
   // Google Drive projects (optional): the tracker, and the "doc saved" call to our own
   // /webhook that the MCP makes after it writes a story doc.
@@ -385,7 +395,9 @@ export class ConnectorTools {
     const native = project.id.startsWith('jira:') ? 'Jira' : project.id.startsWith('gh:') ? 'GitHub Issues' : null
     let hookNote = ''
     let hookError: string | null = null
-    if (plan && !plan.jiraAdmin) {
+    if (this.d.cfg.manualStart && !drive) {
+      hookNote = ' (no webhooks: stories start when you say "work on story <number>")'
+    } else if (plan && !plan.jiraAdmin) {
       hookNote = ' (polling every 60s: webhooks need a Jira admin)'
     } else if (!drive) {
       try {
@@ -439,7 +451,7 @@ export class ConnectorTools {
     }
     // Prove the webhooks work: Azure DevOps' own Test, sent to the engine and received by it.
     const hookLines: string[] = []
-    if (!drive && !native) {
+    if (!drive && !native && !this.d.cfg.manualStart) {
       const url = `${this.d.cfg.publicBaseUrl}/webhook`
       const check = hookError
         ? { ok: false, lines: [`Registering the webhooks failed: ${hookError}`] }
@@ -462,7 +474,7 @@ export class ConnectorTools {
         ? `- Google Drive folder "${project.name}"; each story is a Google Doc in it`
         : native
           ? `- ${native === 'Jira' ? 'Jira space' : `${native} project`} "${project.name}"${jiraSpace ? ` (${jiraSpace.key})` : ''}${hookNote || ` with webhooks to ${brand.product}`}`
-          : `- Azure DevOps project "${project.name}"${hookLines.length ? '' : ` with webhooks to ${brand.product}`}`,
+          : `- Azure DevOps project "${project.name}"${hookNote || (hookLines.length ? '' : ` with webhooks to ${brand.product}`)}`,
       ...hookLines,
       repoUrl ? `- Private GitHub repo ${repoUrl}` : '- No GitHub repo (local git only on the agents box; ask for create_repo when you want one)',
       `- Story #${story} "Initialize ${name}" (Active, tagged autobuild${a.demo ? ' and demo' : ''})${this.d.kickoff && !kickNote ? ', queued for the agents' : ''}`,
@@ -877,6 +889,44 @@ export class ConnectorTools {
     this.d.controls.setAllPaused(paused)
     this.d.store.audit(u.email, paused ? 'pause_all' : 'resume_all', null, 'ok')
     return paused ? 'Paused the agents on every project. A step already running finishes first.' : 'Resumed the agents on every project.'
+  }
+
+  // "Work on / execute / start / continue developing story N": runs the story through the
+  // orchestrator now, whatever the triggers (and on a manual-start install, the only way a
+  // story begins). The orchestrator sends it to the architect or the developers, from where
+  // the story stands. `story` is a number, or the tracker's key (Jira "MEATA-1").
+  async workOnStory(email: string, story: string, project?: string): Promise<string> {
+    const u = this.user(email)
+    const ref = story.trim().replace(/^#/, '')
+    const wi = /^\d+$/.test(ref) ? await this.d.ado.getStory(Number(ref)) : ((await this.d.ado.findStory?.(ref)) ?? null)
+    if (!wi) return `Story ${story} was not found${project ? ` in ${project}` : ''}. Give its number (or its key, e.g. MEATA-1) and the project.`
+    const r = await this.storyIn(email, project ?? wi.project, wi.id)
+    if ('text' in r) return r.text
+    const tags = r.wi.tags
+    const has = (t: string) => tags.some((x) => x.toLowerCase() === t)
+    if (has(TAGS.shipped)) return `Story #${wi.id} "${wi.title}" already shipped. Create a new story for more changes.`
+    if (r.wi.kind !== 'story') return `#${wi.id} is a ${r.wi.type}, not a story; the agents work on stories.`
+    const clear = [TAGS.stop, TAGS.blocked, TAGS.needsInfo].filter(has)
+    const hold = u.role === 'client' ? [TAGS.needsApproval] : []
+    await changeTags(this.d.ado, wi.id, [...(has('autobuild') ? [] : ['autobuild']), TAGS.start, ...hold], clear)
+    await this.docSaved(wi.id, 'updated')
+    this.d.store.audit(u.email, 'work_on_story', r.project.name, `#${wi.id}${clear.length ? ` cleared ${clear.join(', ')}` : ''}${hold.length ? ' (needs approval)' : ''}`)
+    if (hold.length) {
+      await this.askApproval(u.email, r.project.name, wi.id, 'asked to start')
+      return `Story #${wi.id} will start once ${brand.operator} approves it.`
+    }
+    let queued = true
+    if (this.d.kickoff) await this.d.kickoff(r.project.id, wi.id).catch(() => (queued = false))
+    const stage = has(TAGS.qa) ? 'QA' : has(TAGS.building) || has(TAGS.architected) ? 'the developers' : 'the architect'
+    const paused = this.d.controls.isPaused(r.project.id) || this.d.controls.isAllPaused()
+    return [
+      `Story #${wi.id} "${wi.title}" in ${r.project.name} ${queued ? 'is queued for the orchestrator' : 'is tagged to start; it runs when the engine next picks it up'}: it goes to ${stage} next.`,
+      clear.length ? `Cleared ${clear.join(', ')}. If it was waiting for answers, add them with answer_story.` : '',
+      paused ? 'The agents are paused, so it waits until you resume them.' : '',
+      'Follow it with get_story or project_status, or on the dashboard.',
+    ]
+      .filter(Boolean)
+      .join(' ')
   }
 
   private async storyIn(email: string, query: string, id: number): Promise<{ text: string } | { project: TrackerProject; wi: Story }> {

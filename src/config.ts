@@ -143,6 +143,9 @@ const schema = z.object({
   MS_CLIENT_SECRET: z.string().optional(),
   // Projects created through the connector are live without editing LIVE_PROJECTS.
   MCP_PROJECTS_LIVE: bool.default(true),
+  // Intake "manual": no polling, no webhooks; a story begins only when someone says
+  // "work on story N" (connector work_on_story, the dashboard, or the agent:start tag).
+  MANUAL_START: bool.default(false),
   // Milestone emails (Gmail SMTP with an app password). Empty = log only.
   SMTP_USER: z.string().optional(),
   SMTP_PASS: z.string().optional(),
