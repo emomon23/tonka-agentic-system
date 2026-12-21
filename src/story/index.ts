@@ -271,6 +271,7 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
     if (left < 0.5) throw new StoryBlocked(`the story budget ($${config.budgetUsd}) is used up ($${state.costUsd.toFixed(2)} spent)`)
     const remaining = Math.min(left, Math.max(0.5, budget ?? left))
     const r = await step(label, async (rec) => {
+      rec.agent = role
       const out = await deps.runAgent({
       role,
       cwd: wt,

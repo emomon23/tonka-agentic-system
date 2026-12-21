@@ -1,6 +1,7 @@
 # Agent pack: see agents/README.md
 name: devops
 description: "Owns hosting and deploy files (compose, CI workflows)."
+version: 1.0.0
 status: ready
 # Stacks this agent works with ("any" = stack-neutral; project skills add the stack details).
 stacks: [any]

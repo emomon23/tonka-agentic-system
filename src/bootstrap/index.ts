@@ -291,6 +291,7 @@ async function bootstrapProject(req: BootstrapRequest, deps: BootstrapDeps): Pro
               : customStackPrompt(req.project.name, hostname, stack!, story, feedback)
             : onboardPrompt(req.project.name, story, feedback)
         last = await step(`bootstrap agent (round ${round})`, async (rec) => {
+          rec.agent = 'bootstrap'
           const out = await deps.runAgent({
           role: 'bootstrap',
           cwd: dir,

@@ -11,7 +11,8 @@ export interface StepLog {
   status: StepStatus
   costUsd?: number
   error?: string
-  // Agent steps: the model(s) used and the tokens.
+  // Agent steps: which agent pack ran, the model(s) used and the tokens.
+  agent?: string
   model?: string
   tokens?: { input: number; output: number; cacheRead: number; cacheWrite: number }
 }

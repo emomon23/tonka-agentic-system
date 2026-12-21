@@ -15,6 +15,7 @@ import type { TeamStatus } from '../team/server.js'
 import { teamPageHtml } from './team.js'
 import { linksSchema, type ProjectRepoSettings } from '../project/settings.js'
 import { reportCsv } from './report.js'
+import { agentDetail, agentDetailHtml, agentsListHtml, buildAgents } from './agents.js'
 import { VISIBILITIES, type HostRunner, type Visibility } from '../hosting/client.js'
 import { projectForHost, safeNext, SITE_COOKIE, SITE_SESSION_TTL_MS, TICKET_PATH, visibilityOfRow, type SiteAccess } from '../hosting/siteAccess.js'
 
@@ -42,6 +43,8 @@ export interface PortalDeps {
   host?: Pick<HostRunner, 'setVisibility'>
   appsDomain?: string
   siteAccess?: SiteAccess
+  // The Agents page: where packs are looked up, the built-in folder, and the model agents use.
+  agents?: { dirs: string[]; builtInDir: string; model: string }
   // Team server only: the Team page (workers, leases, join codes, reassign).
   team?: {
     status: () => Promise<TeamStatus>
@@ -220,6 +223,7 @@ export function registerPortal(app: FastifyInstance, d: PortalDeps): void {
       allPaused: d.data.allPaused(),
       workers: u.role === 'client' ? undefined : d.worker?.status(),
       team: !!d.team,
+      agents: !!d.agents && u.role !== 'client',
       projects: d.data.projects(scope).map((p) => ({
         ...p,
         repoUrl: u.role === 'client' ? null : p.repoUrl,
@@ -449,6 +453,51 @@ export function registerPortal(app: FastifyInstance, d: PortalDeps): void {
   }
 
   // Reporting: one row per story with its numbers (owner and admins).
+  // Agents: every agent pack, its status, version, skills and a report of its runs.
+  // Not for clients: role prompts and skills are the team's own.
+  if (d.agents) {
+    const agentsCfg = d.agents
+    const agentsFor = (u: User) => {
+      const scope = scopeOf(u)
+      const projects = d.registry
+        .list()
+        .filter((p) => scope.all || scope.projectIds.has(p.ado_project_id))
+        .map((p) => ({ id: p.ado_project_id, name: p.name, slug: p.slug, folder: p.folder }))
+      const runs = d.data.stories(scope, 5000).map((s) => ({ projectId: s.projectId, project: s.project, workItemId: s.workItemId, title: s.title, kind: s.kind, steps: s.steps }))
+      return buildAgents({ dirs: agentsCfg.dirs, builtInDir: agentsCfg.builtInDir, model: agentsCfg.model, projects, runs })
+    }
+    const agentsUser = (req: FastifyRequest, reply: FastifyReply): User | undefined => {
+      const u = signedIn(req)
+      if (!u) {
+        reply.redirect('/', 302)
+        return
+      }
+      if (u.role === 'client') {
+        reply.code(404).send({ error: 'Not found' })
+        return
+      }
+      return u
+    }
+    app.get('/agents', async (req, reply) => {
+      const u = agentsUser(req, reply)
+      if (!u) return reply
+      return html(reply, agentsListHtml(brand.product, agentsFor(u)))
+    })
+    app.get<{ Params: { name: string } }>('/agents/:name', async (req, reply) => {
+      const u = agentsUser(req, reply)
+      if (!u) return reply
+      const a = agentDetail(agentsFor(u), agentsCfg.dirs, req.params.name)
+      if (!a) return reply.code(404).type('text/html').send('<p>No such agent. <a href="/agents">Agents</a></p>')
+      return html(reply, agentDetailHtml(brand.product, a))
+    })
+    app.get('/api/agents', async (req, reply) => {
+      const u = await api(req, reply)
+      if (!u) return
+      if (u.role === 'client') return reply.code(404).send({ error: 'Not found' })
+      return { agents: agentsFor(u).map(({ packSkills, uses, ...a }) => ({ ...a, skills: packSkills.map((s) => s.name), uses: uses.map((x) => ({ ...x, skills: x.skills.map((s) => s.name) })) })) }
+    })
+  }
+
   app.get('/api/report.csv', async (req, reply) => {
     const u = await api(req, reply)
     if (!u) return

@@ -33,6 +33,7 @@ Read `agents/README.md` and `stacks/README.md` first, plus one existing pack (`a
   # Agent pack: see agents/README.md
   name: <name>
   description: "<one line>"
+  version: 1.0.0
   status: draft          # becomes ready only after the trial run (step 5) and the user's OK
   stacks: [<stack id>]
   ```

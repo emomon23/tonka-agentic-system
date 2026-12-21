@@ -10,6 +10,8 @@ import { z } from 'zod'
 const manifestSchema = z.object({
   name: z.string().min(1),
   description: z.string().default(''),
+  // The pack's own version (e.g. 1.2.0), raised when its role or skills change.
+  version: z.union([z.string(), z.number()]).transform(String).optional(),
   status: z.enum(['draft', 'ready']).default('draft'),
   stacks: z.array(z.string()).default(['any']),
   detect: z.array(z.string()).default([]),

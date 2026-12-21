@@ -109,6 +109,7 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
   <h1>Tonka Source Agents</h1>
   <span id="live" class="muted"></span>
   <span class="sp"></span>
+  <a id="agentslink" href="/agents" hidden style="margin-right:.75rem">Agents</a>
   <a id="teamlink" href="/team" hidden style="margin-right:.75rem">Team</a>
   <span class="me" id="me"></span>
   <form method="post" action="/logout" style="margin:0"><button type="submit">Sign out</button></form>
@@ -253,6 +254,7 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
       ? '<div class="banner"><b>Draining:</b> running stories finish, nothing new starts (usually before a restart).' + (admin ? ' <button data-act="undrain">Stop draining</button>' : '') + '</div>'
       : '');
     $('teamlink').hidden = !(state.team && admin);
+    $('agentslink').hidden = !state.agents;
     var sel = $('fproject'), cur = sel.value;
     sel.innerHTML = '<option value="">All projects</option>' + state.projects.map(function (p) { return '<option value="' + esc(p.id) + '">' + esc(p.name) + '</option>' }).join('');
     sel.value = cur;

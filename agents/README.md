@@ -4,7 +4,7 @@ Each folder is one agent. A project's `.agents/project.yaml` maps its tiers to a
 
 ```
 agents/<name>/
-  agent.yaml   # name, description, status (draft | ready), stacks, detect, toolchain
+  agent.yaml   # name, description, version, status (draft | ready), stacks, detect, toolchain
   role.md      # the agent's system prompt
   skills/*.md  # optional: appended to the prompt for every project
 ```
@@ -15,6 +15,7 @@ agents/<name>/
 |---|---|
 | `name` | Must match the folder name. |
 | `description` | One line: what the agent does. |
+| `version` | The pack's version, e.g. `1.2.0`. Raise it when the role or skills change; the dashboard's Agents page shows it next to a fingerprint of the files. |
 | `status` | `ready` agents are used; `draft` agents are listed but not run. |
 | `stacks` | Stacks it works with, e.g. `[aspnet-webforms]`; `any` for stack-neutral agents. |
 | `detect`, `toolchain` | Old fields, still accepted but not used. How a stack is recognised and the tools it needs now live in `stacks/<id>.yaml` (see `stacks/README.md`). |

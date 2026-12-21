@@ -571,3 +571,35 @@ describe('site visibility: public, private (dashboard sign-in), unpublished', ()
     expect((await auth(t, `yachtyo.${APPS}`, tk.pathname + tk.search)).headers.location).toBe(`https://yachtyo.${APPS}/`)
   })
 })
+
+describe('Agents page routes', () => {
+  const agents = { dirs: ['./agents'], builtInDir: './agents', model: 'claude-opus-5-5' }
+  it('signed-in team members see the agents; clients and signed-out visitors do not', async () => {
+    const t = setup(undefined, undefined, BASE, { agents })
+    expect((await t.app.inject({ url: '/agents' })).statusCode).toBe(302)
+    const cookie = t.cookieOf(await t.signIn(OWNER))
+    const list = await t.app.inject({ url: '/agents', headers: { cookie } })
+    expect(list.statusCode).toBe(200)
+    expect(list.body).toContain('href="/agents/architect"')
+    const state = JSON.parse((await t.app.inject({ url: '/api/state', headers: { cookie } })).body)
+    expect(state.agents).toBe(true)
+    const detail = await t.app.inject({ url: '/agents/architect', headers: { cookie } })
+    expect(detail.statusCode).toBe(200)
+    expect(detail.body).toContain('Role')
+    // The seeded architect step (story 11) counts as one run.
+    const api = JSON.parse((await t.app.inject({ url: '/api/agents', headers: { cookie } })).body)
+    expect(api.agents.find((a: { name: string }) => a.name === 'architect').report.runs).toBe(1)
+    expect((await t.app.inject({ url: '/agents/..%2Fsecret', headers: { cookie } })).statusCode).toBe(404)
+
+    await t.tools.registerUser(OWNER, 'client@example.com', 'client')
+    const cc = t.cookieOf(await t.signIn('client@example.com'))
+    expect((await t.app.inject({ url: '/agents', headers: { cookie: cc } })).statusCode).toBe(404)
+    expect((await t.app.inject({ url: '/api/agents', headers: { cookie: cc } })).statusCode).toBe(404)
+  })
+
+  it('the dashboard has the Agents link', async () => {
+    const t = setup()
+    const cookie = t.cookieOf(await t.signIn(OWNER))
+    expect((await t.app.inject({ url: '/', headers: { cookie } })).body).toContain('<a id="agentslink" href="/agents" hidden')
+  })
+})

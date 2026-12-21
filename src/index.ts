@@ -501,7 +501,7 @@ async function main() {
             remove: (id: string) => teamStore!.removeWorker(id),
           }
         : undefined
-      registerPortal(a, { store, tools, data: new PortalData(db, registry, ado, cfg.APPS_DOMAIN), registry, worker, log, baseUrl: cfg.PUBLIC_BASE_URL, adoOrg: cfg.ADO_ORG ?? '', providers, team: teamView, environments: environmentsOf, password: ownerPassword, projectRepo: createProjectRepoSettings(git, registry), host, appsDomain: cfg.APPS_DOMAIN, siteAccess: new SiteAccess(db) })
+      registerPortal(a, { store, tools, data: new PortalData(db, registry, ado, cfg.APPS_DOMAIN), registry, worker, log, baseUrl: cfg.PUBLIC_BASE_URL, adoOrg: cfg.ADO_ORG ?? '', providers, team: teamView, environments: environmentsOf, password: ownerPassword, projectRepo: createProjectRepoSettings(git, registry), host, appsDomain: cfg.APPS_DOMAIN, siteAccess: new SiteAccess(db), agents: { dirs: agentDirs(cfg), builtInDir: cfg.AGENTS_DIR, model: cfg.AGENT_MODEL } })
       if (teamStore) {
         registerTeamApi(a, {
           store: teamStore,

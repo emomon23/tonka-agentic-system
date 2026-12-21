@@ -1,6 +1,7 @@
 # Agent pack: see agents/README.md
 name: db
 description: "Writes database migrations and data access from the contract."
+version: 1.0.0
 status: ready
 # Stacks this agent works with ("any" = stack-neutral; project skills add the stack details).
 stacks: [any]
