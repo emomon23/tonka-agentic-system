@@ -9,6 +9,10 @@ import type { Registry } from '../router/registry.js'
 import type { StepLog } from '../steps.js'
 import { describeArchitect, describeBuild, effectiveTriggers, type ProjectTriggers } from '../project/triggers.js'
 import { brand } from '../brand.js'
+import { parseLinks, type ProjectLink } from '../project/settings.js'
+import type { Visibility } from '../hosting/client.js'
+import { visibilityOfRow } from '../hosting/siteAccess.js'
+import { stageTimes, type Stage, type StoryMetrics } from '../story/metrics.js'
 
 // Read model for the portal: stories (and project setups) with their step timeline,
 // costs, errors, deploy result and queue position, limited to the projects a person can see.
@@ -43,6 +47,27 @@ export interface PortalStory {
   waiting: number // queued events for this story
   // Google Drive projects: the story's Google Doc (ADO stories link to ADO instead).
   docUrl?: string
+  createdBy: string | null
+  assignedTo: string | null
+  // Reporting numbers (not for clients).
+  metrics: PortalMetrics | null
+}
+
+export interface PortalMetrics {
+  stageMs: Record<Stage, number>
+  queueWaitMs: number | null // first event -> agents started
+  humanWaitMs: number // blocked or waiting for answers
+  leadTimeMs: number | null // created -> shipped
+  runs: number
+  retries: number
+  blocks: { at: string; reason: string }[]
+  needsInfo: number
+  questions: number
+  qaFailures: number
+  tokens: StoryMetrics['tokens']
+  models: StoryMetrics['models']
+  code: StoryMetrics['code'] | null
+  shippedAt: string | null
 }
 
 export interface PortalEvent {
@@ -73,6 +98,9 @@ interface StoryJson {
   mergeSha?: string
   appUrl?: string
   done?: string[]
+  createdBy?: string
+  assignedTo?: string
+  metrics?: StoryMetrics
 }
 
 const parse = (s: string | null): StoryJson => {
@@ -116,27 +144,37 @@ export class PortalData {
   // The project's public site, from its .agents/project.yaml: local hosting -> its hostname
   // (or <slug>.<appsDomain>); other hosting -> a `url` in the hosting block, if there is one.
   // Cached per file modification time (the page polls every few seconds).
-  private siteCache = new Map<string, { mtimeMs: number; url: string | null }>()
+  private siteCache = new Map<string, { mtimeMs: number; url: string | null; local: boolean }>()
   siteUrl(folder: string, slug: string): string | null {
+    return this.site(folder, slug).url
+  }
+  // Whether the project's site runs on this machine (hosting.kind: local).
+  hostedHere(folder: string, slug: string): boolean {
+    return this.site(folder, slug).local
+  }
+  private site(folder: string, slug: string): { url: string | null; local: boolean } {
     const file = join(folder, PROJECT_CONFIG_PATH)
     let mtimeMs: number
     try {
       mtimeMs = statSync(file).mtimeMs
     } catch {
-      return null
+      return { url: null, local: false }
     }
     const hit = this.siteCache.get(file)
-    if (hit && hit.mtimeMs === mtimeMs) return hit.url
+    if (hit && hit.mtimeMs === mtimeMs) return hit
     let url: string | null = null
+    let local = false
     try {
       const h = parseProjectConfig(readFileSync(file, 'utf8'), file).hosting as { kind: string; hostname?: string; url?: unknown }
+      local = h.kind === 'local'
       if (h.kind === 'local') url = h.hostname ? `https://${h.hostname}` : this.appsDomain ? `https://${slug}.${this.appsDomain}` : null
       else if (typeof h.url === 'string' && /^https?:\/\//.test(h.url)) url = h.url
     } catch {
       url = null
     }
-    this.siteCache.set(file, { mtimeMs, url })
-    return url
+    const out = { mtimeMs, url, local }
+    this.siteCache.set(file, out)
+    return out
   }
 
   // Fills titles the portal is missing (queued stories, old records) from the cache, and
@@ -169,7 +207,21 @@ export class PortalData {
     await this.titleFill
   }
 
-  projects(scope: Scope): { id: string; name: string; slug: string; status: string; paused: boolean; demo: boolean; siteUrl: string | null; triggers: ProjectTriggers; triggersText: string }[] {
+  projects(scope: Scope): {
+    id: string
+    name: string
+    slug: string
+    status: string
+    paused: boolean
+    demo: boolean
+    siteUrl: string | null
+    repoUrl: string | null
+    links: ProjectLink[]
+    visibility: Visibility
+    hostedHere: boolean
+    triggers: ProjectTriggers
+    triggersText: string
+  }[] {
     let demos = new Set<string>()
     try {
       demos = new Set((this.db.prepare('SELECT ado_project_id FROM mcp_projects WHERE demo = 1').all() as { ado_project_id: string }[]).map((r) => r.ado_project_id))
@@ -189,6 +241,10 @@ export class PortalData {
           paused: isProjectPaused(this.db, p.ado_project_id),
           demo: demos.has(p.ado_project_id),
           siteUrl: p.status === 'active' ? this.siteUrl(p.folder, p.slug) : null,
+          repoUrl: p.repo_url && /^https:\/\//.test(p.repo_url) ? p.repo_url : null,
+          links: parseLinks(p.links),
+          visibility: visibilityOfRow(p),
+          hostedHere: this.hostedHere(p.folder, p.slug),
           triggers,
           triggersText: `Architect ${describeArchitect(triggers)}; dev & QA ${describeBuild(triggers)}.`,
         }
@@ -217,6 +273,10 @@ export class PortalData {
       waiting.set(id, w)
     }
 
+    // When each story first reached the queue (for the queue wait).
+    this.firstSeen = new Map(
+      (this.db.prepare('SELECT work_item_id, MIN(received_at) AS at FROM events GROUP BY work_item_id').all() as { work_item_id: number; at: number }[]).map((r) => [Number(r.work_item_id), Number(r.at)]),
+    )
     const out: PortalStory[] = []
     const seen = new Set<number>()
     const rows = this.db
@@ -318,6 +378,34 @@ export class PortalData {
     }))
   }
 
+  private firstSeen = new Map<number, number>()
+
+  private metrics(workItemId: number, s: StoryJson, steps: StepLog[]): PortalMetrics | null {
+    const m = s.metrics
+    if (!m && !steps.length) return null
+    const started = s.startedAt ?? steps[0]?.startedAt
+    const first = this.firstSeen.get(workItemId)
+    const ms = (iso?: string) => (iso ? Date.parse(iso) : NaN)
+    const queue = first && started ? ms(started) - first : NaN
+    const lead = s.createdAt && m?.shippedAt ? ms(m.shippedAt) - ms(s.createdAt) : NaN
+    return {
+      stageMs: stageTimes(steps),
+      queueWaitMs: Number.isFinite(queue) && queue >= 0 ? queue : null,
+      humanWaitMs: (m?.humanWaitMs ?? 0) + (m?.heldSince ? Math.max(0, Date.now() - ms(m.heldSince)) : 0),
+      leadTimeMs: Number.isFinite(lead) && lead >= 0 ? lead : null,
+      runs: m?.runs ?? 0,
+      retries: m?.retries ?? 0,
+      blocks: m?.blocks ?? [],
+      needsInfo: m?.needsInfo ?? 0,
+      questions: m?.questions ?? 0,
+      qaFailures: m?.qaFailures ?? 0,
+      tokens: m?.tokens ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      models: m?.models ?? {},
+      code: m?.code ?? null,
+      shippedAt: m?.shippedAt ?? null,
+    }
+  }
+
   private row(
     scope: Scope,
     project: string,
@@ -367,6 +455,9 @@ export class PortalData {
       steps,
       summaries: s.summaries ?? {},
       waiting: waitingCount,
+      createdBy: s.createdBy ?? null,
+      assignedTo: s.assignedTo ?? null,
+      metrics: scope.client ? null : this.metrics(workItemId, s, steps),
     }
   }
 }

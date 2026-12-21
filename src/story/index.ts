@@ -16,6 +16,7 @@ import type { Git } from '../bootstrap/git.js'
 import type { HostRunner } from '../hosting/client.js'
 import type { Notifier } from '../notify.js'
 import { buildGateOpen, TAGS } from '../orchestrator/state.js'
+import { addUsage, held, metricsOf, parseNumstat, resumed, type StoryMetrics } from './metrics.js'
 import { effectiveTriggers } from '../project/triggers.js'
 import { parseProjectConfig, PROJECT_CONFIG_PATH, type ProjectConfig } from '../project/config.js'
 import type { ProjectDb } from '../provision/postgres.js'
@@ -85,7 +86,17 @@ export interface StoryState {
   // Why this story opens a pull request although the project merges automatically
   // (it changed files that control how stories are checked or built).
   reviewReason?: string
+  // For the portal and reports: who created the story (for stories made through Claude,
+  // the person who asked), who it's assigned to, and the reporting numbers.
+  createdBy?: string
+  assignedTo?: string
+  metrics?: StoryMetrics
 }
+
+const who = (i: { displayName?: string; uniqueName?: string } | undefined) => i?.displayName || i?.uniqueName || undefined
+// Stories created through Claude are created by the engine's account; their description
+// says who asked ("Requested by jane@example.com").
+const requestedBy = (html: string) => /Requested by\s+([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/.exec(html)?.[1]
 
 export class StoryBlocked extends Error {}
 class NeedsInfo extends Error {
@@ -198,10 +209,13 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
   const projectName = wi.project || req.project.name
   const pid = req.project.ado_project_id
   const state = loadStory(deps.db, pid, wi.id)
+  const metrics = metricsOf(state)
+  metrics.runs++
   // We only get here for a blocked / needs-info story after a human removed that tag:
   // a retry. Re-run verification with fresh fix rounds; after needs-info, re-plan.
   const prev = (deps.db.prepare('SELECT status FROM stories WHERE ado_project_id = ? AND work_item_id = ?').get(pid, wi.id) as { status: string } | undefined)?.status
   if (prev === 'blocked' || prev === 'needs-info') {
+    resumed(metrics)
     if (state.deploy && !DEPLOY_OK.includes(state.deploy.conclusion)) {
       // A failed deploy: check the deploy again (it may have been re-run) and report anew.
       state.done = state.done.filter((d) => d !== 'deploy' && d !== 'report')
@@ -220,6 +234,8 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
   const title = wi.title
   state.title = title
   if (wi.createdAt) state.createdAt = wi.createdAt
+  state.createdBy = requestedBy(wi.description) ?? who(wi.createdBy) ?? state.createdBy
+  state.assignedTo = who(wi.assignee)
 
   // ---- dependencies: wait until every predecessor story has shipped ----------------------
   // "Depends on #123" in the description becomes a Predecessor link first.
@@ -269,6 +285,9 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
       transcriptFile: join(runDir, `${label}-${Date.now()}.jsonl`),
       })
       rec.costUsd = out.costUsd
+      rec.model = Object.keys(out.models ?? {}).join(', ') || deps.cfg.agentModel
+      if (out.usage) rec.tokens = out.usage
+      addUsage(metrics, out.usage, out.models)
       if (out.status === 'blocked') {
         rec.status = 'blocked'
         rec.error = out.summary.slice(0, 2000)
@@ -528,6 +547,7 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
           return f
         })
         if (!failure) return
+        metrics.qaFailures++
         if (state.fixRounds >= config.fixLoopMax) {
           throw new StoryBlocked(`tests still failing after ${state.fixRounds} fix rounds:\n${failure.slice(-3000)}`)
         }
@@ -554,6 +574,10 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
     }
 
     // ---- ship: history, push, merge or PR ----------------------------------------------------
+    if (!metrics.code && deps.git.diffNumstat) {
+      const out = await deps.git.diffNumstat(wt, base).catch(() => null)
+      if (out !== null) metrics.code = parseNumstat(out)
+    }
     if (!isDone('history')) {
       await writeInside(wt, `docs/history/story-${wi.id}.md`, historyMarkdown(wi, config, state))
       await commit('POST AGENT SUMMARY')
@@ -689,6 +713,8 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
     }
     await deps.git.removeWorktree(repoDir, wt)
     const deployFailed = config.merge.mode === 'auto' && !!state.deploy && !DEPLOY_OK.includes(state.deploy.conclusion)
+    if (deployFailed) held(metrics, 'blocked', `deploy ${state.deploy?.conclusion}`)
+    else metrics.shippedAt = new Date().toISOString()
     if (!deployFailed) await afterShipped(wi.id, projectName, deps).catch((e) => log.warn({ err: (e as Error).message }, 'could not release dependent stories'))
     save(deployFailed ? 'blocked' : 'shipped', deployFailed ? (state.deploy?.error ?? `deploy ${state.deploy?.conclusion}${state.deploy?.url ? ` (${state.deploy.url})` : ''}`).slice(0, 2000) : null)
     return config.merge.mode === 'auto'
@@ -710,6 +736,7 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
       }
     }
     if (e instanceof NeedsInfo) {
+      held(metrics, 'needs-info', e.questions[0] ?? '', e.questions.length)
       save('needs-info')
       await changeTags(ado, wi.id, [TAGS.needsInfo])
       await ado.comment(
@@ -730,6 +757,7 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
       return `story #${wi.id} needs info`
     }
     const msg = (e as Error).message
+    held(metrics, 'blocked', msg)
     save('blocked', msg.slice(0, 2000))
     log.error({ story: wi.id, err: msg }, 'story blocked')
     try {

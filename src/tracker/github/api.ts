@@ -11,6 +11,7 @@ export interface GhIssue {
   state_reason?: string | null
   labels: ({ name: string } | string)[]
   assignees?: { login: string }[]
+  user?: { login: string } | null
   created_at: string
   updated_at: string
   html_url: string

@@ -207,6 +207,47 @@ describe('story pipeline', () => {
     expect(s.steps.every((x) => x.finishedAt && x.finishedAt >= x.startedAt)).toBe(true)
   })
 
+  it('records reporting metrics: tokens and models, failed checks, code size, who created and is assigned the story', async () => {
+    const usageAgent = async (i: AgentRunInput): Promise<AgentRunResult> => ({
+      ...(await agent()(i)),
+      usage: { input: 1000, output: 200, cacheRead: 50, cacheWrite: 10 },
+      models: { 'claude-opus-5-5': { costUsd: 0.5, input: 1000, output: 200 } },
+    })
+    const t = setup(usageAgent, { failTests: 1 })
+    const w = t.items.find((x) => x.id === 77)!
+    w.fields['System.Description'] = '<p>GET /api/ping</p><p><i>Requested by jane@example.com via Claude.</i></p>'
+    w.fields['System.CreatedBy'] = { displayName: 'Agents Bot', uniqueName: 'bot@example.com' }
+    w.fields['System.AssignedTo'] = { displayName: 'Joe Dev', uniqueName: 'joe@example.com' }
+    t.deps.git.diffNumstat = async () => '10\t2\tapp/server/ping.ts\n5\t0\ttests/ping.test.ts\n-\t-\tlogo.png\n'
+    await runStory({ project: t.project, config: t.config, workItemId: 77 }, t.deps)
+    const s = JSON.parse((db.prepare('SELECT state FROM stories WHERE work_item_id = 77').get() as { state: string }).state)
+    expect(s.createdBy).toBe('jane@example.com') // the person who asked, not the engine's account
+    expect(s.assignedTo).toBe('Joe Dev')
+    const agents = s.steps.filter((x: { costUsd?: number }) => x.costUsd !== undefined).length
+    expect(s.metrics).toMatchObject({ runs: 1, retries: 0, qaFailures: 1, code: { files: 3, added: 15, removed: 2, testFiles: 1 } })
+    expect(s.metrics.tokens).toEqual({ input: 1000 * agents, output: 200 * agents, cacheRead: 50 * agents, cacheWrite: 10 * agents })
+    expect(s.metrics.models['claude-opus-5-5'].costUsd).toBeCloseTo(0.5 * agents)
+    expect(s.metrics.shippedAt).toBeTruthy()
+    expect(s.steps.find((x: { name: string }) => x.name === 'architect')).toMatchObject({ model: 'claude-opus-5-5', tokens: { input: 1000 } })
+  })
+
+  it('counts the time a blocked story waited for a person, and the retry', async () => {
+    const t = setup(agent(), { failTests: 10 })
+    await runStory({ project: t.project, config: t.config, workItemId: 77 }, t.deps)
+    const st = () => JSON.parse((db.prepare('SELECT state FROM stories WHERE work_item_id = 77').get() as { state: string }).state)
+    expect(st().metrics).toMatchObject({ blocks: [{ reason: expect.stringContaining('tests still failing') }], heldSince: expect.any(String), qaFailures: 3 })
+    const s = st()
+    s.metrics.heldSince = new Date(Date.now() - 3_600_000).toISOString() // blocked for an hour
+    db.prepare('UPDATE stories SET state = ? WHERE work_item_id = 77').run(JSON.stringify(s))
+    t.items.find((w) => w.id === 77)!.fields['System.Tags'] = 'autobuild; agent:qa'
+    t.deps.runCommand = async () => ({ code: 0, stdout: '', stderr: '' })
+    await runStory({ project: t.project, config: t.config, workItemId: 77 }, t.deps)
+    const m = st().metrics
+    expect(m).toMatchObject({ runs: 2, retries: 1 })
+    expect(m.heldSince).toBeUndefined()
+    expect(m.humanWaitMs).toBeGreaterThanOrEqual(3_600_000)
+  })
+
   it('marks a failed deploy as blocked, and a rerun checks the deploy again without rebuilding', async () => {
     const t = setup(agent())
     t.deps.waitForDeploy = async () => ({ conclusion: 'failure', url: 'https://github.com/x/actions/runs/2', workflows: ['deploy'] })

@@ -91,6 +91,7 @@ export function createGithubIssuesTracker(opts: { api: GithubIssuesApi; refs: Re
       stateKind: KIND_OF_NAME[state.toLowerCase()] ?? 'other',
       tags: labels.filter((l) => !OWN_LABELS.has(l.toLowerCase())),
       assignee: login ? { displayName: login, uniqueName: login } : {},
+      createdBy: i.user?.login ? { displayName: i.user.login, uniqueName: i.user.login } : {},
       createdAt: i.created_at,
       parentIds: refs.related(id, 'parent'),
       childIds: refs.related(id, 'child'),

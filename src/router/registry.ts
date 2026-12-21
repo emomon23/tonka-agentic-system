@@ -18,6 +18,10 @@ export interface ProjectRow {
   repo_mode: RepoMode
   // JSON ProjectTriggers (src/project/triggers.ts), or null = project.yaml's trigger.
   triggers?: string | null
+  // JSON [{name, url}] environment links (src/project/settings.ts), null = none.
+  links?: string | null
+  // Who can see the site on this machine: public (null), private or unpublished.
+  visibility?: string | null
 }
 
 export type RepoMode = 'github' | 'local'
@@ -74,7 +78,7 @@ export class Registry {
     return res.changes === 1 ? (this.get(p.adoProjectId) ?? null) : null
   }
 
-  update(adoProjectId: string, fields: Partial<Pick<ProjectRow, 'repo_url' | 'mode' | 'state' | 'repo_mode' | 'triggers'>>, now = Date.now()): void {
+  update(adoProjectId: string, fields: Partial<Pick<ProjectRow, 'repo_url' | 'mode' | 'state' | 'repo_mode' | 'triggers' | 'links' | 'visibility'>>, now = Date.now()): void {
     const keys = Object.keys(fields) as (keyof typeof fields)[]
     if (keys.length === 0) return
     const sets = keys.map((k) => `${k} = ?`).join(', ')

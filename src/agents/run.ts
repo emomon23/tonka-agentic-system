@@ -35,6 +35,9 @@ export interface AgentRunResult {
   summary: string
   filesChanged: string[]
   costUsd: number
+  // Tokens in all, and per model (absent from runners that don't report them).
+  usage?: { input: number; output: number; cacheRead: number; cacheWrite: number }
+  models?: Record<string, { costUsd: number; input: number; output: number }>
   turns: number
   subtype: string
   // The agent's full final JSON report (e.g. the architect's tiers and questions).
@@ -188,6 +191,8 @@ export const runAgent: AgentRunner = async (input) => {
   let cost = 0
   let turns = 0
   let subtype = 'unknown'
+  let usage: AgentRunResult['usage']
+  let models: AgentRunResult['models']
   for await (const msg of query({ prompt: input.prompt + toolchainNote(input.extraEnv) + REPORT_INSTRUCTIONS, options }) as AsyncIterable<SDKMessage>) {
     await appendFile(input.transcriptFile, JSON.stringify(msg) + '\n')
     if (msg.type === 'result') {
@@ -195,6 +200,10 @@ export const runAgent: AgentRunner = async (input) => {
       turns = msg.num_turns
       subtype = msg.subtype
       if (msg.subtype === 'success') finalText = msg.result
+      const u = msg.usage as { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } | undefined
+      if (u) usage = { input: u.input_tokens ?? 0, output: u.output_tokens ?? 0, cacheRead: u.cache_read_input_tokens ?? 0, cacheWrite: u.cache_creation_input_tokens ?? 0 }
+      const mu = (msg as { modelUsage?: Record<string, { inputTokens?: number; outputTokens?: number; costUSD?: number }> }).modelUsage
+      if (mu) models = Object.fromEntries(Object.entries(mu).map(([k, v]) => [k, { costUsd: v.costUSD ?? 0, input: v.inputTokens ?? 0, output: v.outputTokens ?? 0 }]))
     }
   }
 
@@ -204,6 +213,8 @@ export const runAgent: AgentRunner = async (input) => {
     summary: report.summary ?? (subtype === 'success' ? finalText.slice(-1500) : `agent stopped: ${subtype}`),
     filesChanged: report.filesChanged ?? [],
     costUsd: cost,
+    ...(usage ? { usage } : {}),
+    ...(models ? { models } : {}),
     turns,
     subtype,
     report: report.raw ?? {},

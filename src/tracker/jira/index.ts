@@ -108,6 +108,7 @@ export function createJiraTracker(opts: JiraTrackerOptions): JiraTracker {
       stateKind: CATEGORY_KIND[f.status?.statusCategory?.key ?? ''] ?? 'other',
       tags: f.labels ?? [],
       assignee: f.assignee ? { displayName: f.assignee.displayName, uniqueName: f.assignee.emailAddress ?? f.assignee.accountId } : {},
+      createdBy: f.reporter ? { displayName: f.reporter.displayName, uniqueName: f.reporter.emailAddress ?? f.reporter.accountId } : {},
       createdAt: f.created,
       parentIds: uniq([...refs.related(id, 'parent'), ...(f.parent ? [idOf(f.parent)] : [])]),
       childIds: uniq([...refs.related(id, 'child'), ...(f.subtasks ?? []).map(idOf)]),

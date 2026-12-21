@@ -120,6 +120,21 @@ CREATE TABLE IF NOT EXISTS deployments (
 );
 CREATE INDEX IF NOT EXISTS deployments_project ON deployments (project_id, env, id);
 
+-- Private sites (projects.visibility = private): a one-time ticket from the dashboard
+-- sign-in, swapped on the site's own host for a session cookie scoped to that host.
+CREATE TABLE IF NOT EXISTS site_tickets (
+  ticket_hash TEXT PRIMARY KEY,
+  host        TEXT NOT NULL,
+  email       TEXT NOT NULL,
+  next        TEXT NOT NULL,
+  expires_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS site_sessions (
+  token_hash TEXT PRIMARY KEY,
+  host       TEXT NOT NULL,
+  email      TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS kv (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -132,6 +147,8 @@ const ADDED_COLUMNS: [table: string, column: string, ddl: string][] = [
   ['projects', 'state', 'TEXT'], // JSON: bootstrap progress (steps done, cost, commits)
   ['projects', 'repo_mode', "TEXT NOT NULL DEFAULT 'github'"], // github | local (no GitHub repo yet)
   ['projects', 'triggers', 'TEXT'], // JSON ProjectTriggers, null = project.yaml trigger (schema 2)
+  ['projects', 'links', 'TEXT'], // JSON [{name, url}]: environment links shown on the dashboard (schema 6)
+  ['projects', 'visibility', 'TEXT'], // public | private | unpublished; null = public (schema 7)
 ]
 
 // Stored in the DB as PRAGMA user_version. Bump it with every schema change, and keep
@@ -141,7 +158,9 @@ const ADDED_COLUMNS: [table: string, column: string, ddl: string][] = [
 //   3: mcp_projects.demo / stack / pending_triggers / created_repo_url (src/connector/store.ts)
 //   4: tracker_refs (Jira and GitHub Issues ids and links)
 //   5: deployments (staging and production deploys, promotions)
-export const SCHEMA_VERSION = 5
+//   6: projects.links (dashboard environment links)
+//   7: projects.visibility, site_tickets, site_sessions (public / private / unpublished sites)
+export const SCHEMA_VERSION = 7
 
 export function schemaVersion(db: DatabaseSync): number {
   return Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)

@@ -5,7 +5,7 @@ import { readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { join, posix } from 'node:path'
 import { parse } from 'yaml'
-import { ComposeError, envOf, instanceOf, normalizeCompose, traefikRoute, validateSlug, type Env } from './validate.ts'
+import { ComposeError, envOf, instanceOf, normalizeCompose, traefikRoute, validateSlug, visibilityOf, type Env, type Visibility } from './validate.ts'
 
 // host-runner: the only container with the Docker socket. It exposes three calls on the
 // compose network (no published port), each needing HOST_RUNNER_TOKEN:
@@ -24,6 +24,15 @@ const PROJECTS_DIR = process.env.PROJECTS_DIR ?? '/work/projects'
 const SECRETS_DIR = process.env.SECRETS_DIR ?? '/secrets'
 const ROUTES_DIR = process.env.ROUTES_DIR ?? '/routes'
 const DOMAIN = process.env.APPS_DOMAIN ?? 'localhost'
+// Where Traefik asks whether a visitor may see a private site (the engine's /_site/auth).
+const SITE_AUTH_URL = process.env.SITE_AUTH_URL ?? 'http://agents:3000/_site/auth'
+
+// Writes (public, private) or removes (unpublished) an instance's route.
+async function writeRoute(name: string, visibility: Visibility) {
+  const file = join(ROUTES_DIR, `${name}.yml`)
+  if (visibility === 'unpublished') await rm(file, { force: true })
+  else await writeFile(file, traefikRoute(name, DOMAIN, visibility, SITE_AUTH_URL))
+}
 // Toolchain containers: the projects folder as the host sees it (for bind mounts), the
 // network they join (database access for tests), and the uid the agents run as.
 const PROJECTS_HOST_DIR = process.env.PROJECTS_HOST_DIR ?? ''
@@ -93,7 +102,7 @@ const serially = <T>(fn: () => Promise<T>): Promise<T> => {
   return next
 }
 
-async function deploy(slug: string, env?: Env) {
+async function deploy(slug: string, env?: Env, visibility: Visibility = 'public') {
   const inst = instanceOf(slug, env)
   const projectDir = join(PROJECTS_DIR, inst.folder)
   const composeFile = join(projectDir, 'deploy', 'compose.yml')
@@ -120,8 +129,8 @@ async function deploy(slug: string, env?: Env) {
   log('deploying', { slug, env: env ?? 'default' })
   const r = await docker(['compose', '-p', inst.name, '-f', runFile, 'up', '-d', '--build', '--remove-orphans'], 20 * 60_000)
   if (r.code !== 0) return { ok: false, error: `docker compose up failed (exit ${r.code})`, output: r.output.slice(-6000) }
-  await writeFile(join(ROUTES_DIR, `${inst.name}.yml`), traefikRoute(inst.name, DOMAIN))
-  log('deployed', { slug, env: env ?? 'default' })
+  await writeRoute(inst.name, visibility)
+  log('deployed', { slug, env: env ?? 'default', visibility })
   return { ok: true, url: `https://${inst.name}.${DOMAIN}`, output: r.output.slice(-2000) }
 }
 
@@ -262,8 +271,27 @@ createServer(async (req, res) => {
       const body = await readBody(req)
       const slug = validateSlug(body.slug)
       const env = envOf(body.env)
-      const result = await serially(() => (url.pathname === '/deploy' ? deploy(slug, env) : url.pathname === '/stop' ? stop(slug, env) : purge(slug)))
+      const visibility = visibilityOf(body.visibility)
+      const result = await serially(() => (url.pathname === '/deploy' ? deploy(slug, env, visibility) : url.pathname === '/stop' ? stop(slug, env) : purge(slug)))
       return send(res, result.ok ? 200 : 500, result)
+    }
+    // Who can see a project's site: rewrite the routes of its running instances.
+    if (req.method === 'POST' && url.pathname === '/visibility') {
+      const body = await readBody(req)
+      const slug = validateSlug(body.slug)
+      const visibility = visibilityOf(body.visibility)
+      const result = await serially(async () => {
+        const changed: string[] = []
+        for (const name of [slug, `${slug}-staging`]) {
+          const r = await docker(['compose', '-p', name, 'ps', '-q'], 30_000)
+          if (r.code !== 0 || !r.output.trim()) continue // not running here
+          await writeRoute(name, visibility)
+          changed.push(name)
+        }
+        log('visibility', { slug, visibility, changed })
+        return { ok: true, visibility, instances: changed }
+      })
+      return send(res, 200, result)
     }
     if (req.method === 'POST' && url.pathname === '/exec-ticket') return send(res, 200, issueTicket(await readBody(req)))
     const m = /^\/status\/([^/]+)$/.exec(url.pathname)

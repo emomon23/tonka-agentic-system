@@ -11,6 +11,9 @@ export interface StepLog {
   status: StepStatus
   costUsd?: number
   error?: string
+  // Agent steps: the model(s) used and the tokens.
+  model?: string
+  tokens?: { input: number; output: number; cacheRead: number; cacheWrite: number }
 }
 
 const MAX_STEPS = 300

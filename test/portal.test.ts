@@ -12,13 +12,14 @@ import { registerPortal, type PortalDeps } from '../src/portal/http.js'
 import { openDb, rememberTitle, setProjectPaused, isProjectPaused } from '../src/queue/db.js'
 import { enqueue } from '../src/queue/events.js'
 import { Registry } from '../src/router/registry.js'
+import { SiteAccess } from '../src/hosting/siteAccess.js'
 import { fakeAdo, silentLog, story } from './helpers.js'
 
 const OWNER = 'jordan@example.com'
 const JESSY = 'jessy@client.example'
 const BASE = 'https://agents.example.com'
 
-function setup(team?: PortalDeps['team'], password?: PortalDeps['password'], baseUrl = BASE) {
+function setup(team?: PortalDeps['team'], password?: PortalDeps['password'], baseUrl = BASE, extra: Partial<PortalDeps> | ((db: ReturnType<typeof openDb>) => Partial<PortalDeps>) = {}) {
   const db = openDb(':memory:')
   const store = new ConnectorStore(db)
   store.ensureOwner(OWNER)
@@ -87,7 +88,7 @@ function setup(team?: PortalDeps['team'], password?: PortalDeps['password'], bas
     extend: (a) => {
       const providers = { google: { clientId: 'gid', clientSecret: 'gs' } }
       registerConnector(a, { store, tools, log: silentLog, baseUrl, providers, exchange: async () => signedInAs, password })
-      registerPortal(a, { store, tools, data, registry, log: silentLog, baseUrl, adoOrg: 'contoso', providers, team, password })
+      registerPortal(a, { store, tools, data, registry, log: silentLog, baseUrl, adoOrg: 'contoso', providers, team, password, ...(typeof extra === 'function' ? extra(db) : extra) })
     },
   })
   const signIn = async (email: string) => {
@@ -370,5 +371,203 @@ describe('portal: story links and local sign-in', () => {
     // Scripts and API calls (the installer's checks) are not redirected.
     expect((await t.app.inject({ url: '/health', headers: { host: '127.0.0.1:3000' } })).statusCode).toBe(200)
     expect((await t.app.inject({ url: '/', headers: { host: 'localhost:3000', accept: 'text/html' } })).statusCode).toBe(200)
+  })
+})
+
+describe('dashboard: project bar, settings (gates, environments), people and report', () => {
+  const repoGate = () => {
+    const calls: string[] = []
+    let mode: 'pr' | 'auto' = 'pr'
+    return {
+      calls,
+      projectRepo: {
+        mergeMode: async () => mode,
+        setMergeMode: async (id: string, m: 'pr' | 'auto', by: string) => (calls.push(`${id} ${m} ${by}`), (mode = m), `PR gate ${m === 'pr' ? 'on' : 'off'}.`),
+      },
+    }
+  }
+
+  it('the page has the project select on its own row, no project chips, and the people columns', async () => {
+    const t = setup()
+    const cookie = t.cookieOf(await t.signIn(OWNER))
+    const html = (await t.app.inject({ url: '/', headers: { cookie } })).body
+    expect(html).toMatch(/<div class="pbar">\s*<select id="fproject"/)
+    expect(html).not.toContain('id="projects"')
+    expect(html).toContain('<th class="hide-sm">Created by</th><th>Assigned to</th>')
+  })
+
+  it('reads and saves gates, the PR gate and environment links; the links show in the project bar data', async () => {
+    const g = repoGate()
+    const t = setup(undefined, undefined, BASE, { projectRepo: g.projectRepo })
+    const cookie = t.cookieOf(await t.signIn(OWNER))
+    const got = (await t.app.inject({ url: '/api/project/p-erp/settings', headers: { cookie } })).json()
+    expect(got).toMatchObject({ triggers: { architect: { on: 'on-active' }, build: { on: 'after-architect' } }, mergeMode: 'pr', mergeError: null, links: [] })
+
+    const save = (payload: object) => t.app.inject({ method: 'POST', url: '/api/project/p-erp/settings', headers: { cookie }, payload })
+    const links = [{ name: 'Dev', url: 'https://dev.erp.example.com' }, { name: 'Prod', url: 'https://erp.example.com' }]
+    const ok = await save({ architect: 'on-save', build: 'on-active', mergeMode: 'auto', links })
+    expect(ok.statusCode).toBe(200)
+    expect(ok.json().message).toContain('Environments: Dev, Prod.')
+    expect(ok.json().message).toContain('PR gate off.')
+    expect(g.calls).toEqual([`p-erp auto ${OWNER}`])
+    const p = (await t.app.inject({ url: '/api/state', headers: { cookie } })).json().projects.find((x: { id: string }) => x.id === 'p-erp')
+    expect(p).toMatchObject({ links, repoUrl: 'https://github.com/x/p-erp', triggers: { architect: { on: 'on-save' }, build: { on: 'on-active' } } })
+    // The gates pass through to the orchestrator: they are the project's stored triggers.
+    expect(JSON.parse(t.db.prepare("SELECT triggers FROM projects WHERE ado_project_id = 'p-erp'").get()!.triggers as string)).toMatchObject({ architect: { on: 'on-save' }, build: { on: 'on-active' } })
+
+    // Removing every environment; no PR gate change means no commit to the repo.
+    expect((await save({ architect: 'on-active', build: 'after-architect', links: [] })).json().message).toContain('No environment links.')
+    expect(g.calls).toHaveLength(1)
+    expect((await save({ architect: 'on-active', build: 'after-architect', links: [{ name: 'X', url: 'javascript:alert(1)' }] })).statusCode).toBe(400)
+    expect((await save({ architect: 'on-active', build: 'after-architect', mergeMode: 'sometimes' })).statusCode).toBe(400)
+  })
+
+  it('only the owner, admins and the project owner see or change settings; clients get no repo link or metrics', async () => {
+    const g = repoGate()
+    const t = setup(undefined, undefined, BASE, { projectRepo: g.projectRepo })
+    t.tools.registerUser(OWNER, 'joe@example.com')
+    await t.tools.grantProject(OWNER, 'joe@example.com', 'ERP Anchor')
+    const joe = t.cookieOf(await t.signIn('joe@example.com'))
+    expect((await t.app.inject({ url: '/api/project/p-erp/settings', headers: { cookie: joe } })).statusCode).toBe(403)
+    expect((await t.app.inject({ method: 'POST', url: '/api/project/p-erp/settings', headers: { cookie: joe }, payload: { architect: 'on-save', build: 'after-architect', mergeMode: 'auto' } })).statusCode).toBe(403)
+    expect((await t.app.inject({ url: '/api/report.csv', headers: { cookie: joe } })).statusCode).toBe(403)
+    expect(g.calls).toEqual([])
+
+    t.tools.registerUser(OWNER, 'cara@client.com', 'client')
+    await t.tools.grantProject(OWNER, 'cara@client.com', 'YachtYo')
+    const cara = t.cookieOf(await t.signIn('cara@client.com'))
+    const st = (await t.app.inject({ url: '/api/state', headers: { cookie: cara } })).json()
+    expect(st.projects[0].repoUrl).toBeNull()
+    expect(st.stories.every((s: { metrics: unknown }) => s.metrics === null)).toBe(true)
+  })
+
+  it('shows who created a story and who it is assigned to, its metrics, and a CSV report for admins', async () => {
+    const t = setup()
+    const metrics = { runs: 1, retries: 0, blocks: [], needsInfo: 0, questions: 0, qaFailures: 2, humanWaitMs: 0, tokens: { input: 900, output: 100, cacheRead: 0, cacheWrite: 0 }, models: {}, code: { files: 4, added: 30, removed: 3, testFiles: 1 }, shippedAt: new Date().toISOString() }
+    t.db
+      .prepare("INSERT INTO stories (ado_project_id, work_item_id, status, state, last_error, updated_at) VALUES ('p-yy', 51, 'shipped', ?, NULL, ?)")
+      .run(JSON.stringify({ title: 'Report me', createdAt: new Date(Date.now() - 3_600_000).toISOString(), createdBy: 'jane@example.com', assignedTo: 'Joe Dev', costUsd: 2, metrics }), Date.now())
+    const cookie = t.cookieOf(await t.signIn(OWNER))
+    const s = (await t.app.inject({ url: '/api/state', headers: { cookie } })).json().stories.find((x: { workItemId: number }) => x.workItemId === 51)
+    expect(s).toMatchObject({ createdBy: 'jane@example.com', assignedTo: 'Joe Dev', metrics: { qaFailures: 2, tokens: { input: 900 }, code: { files: 4 } } })
+    expect(s.metrics.leadTimeMs).toBeGreaterThanOrEqual(3_590_000)
+    const csv = await t.app.inject({ url: '/api/report.csv', headers: { cookie } })
+    expect(csv.statusCode).toBe(200)
+    expect(String(csv.headers['content-type'])).toContain('text/csv')
+    expect(csv.body).toContain('YachtYo,51,Report me,shipped,jane@example.com,Joe Dev')
+  })
+})
+
+describe('site visibility: public, private (dashboard sign-in), unpublished', () => {
+  const APPS = 'agents.example.com' // apps live at <slug>.<APPS_DOMAIN>, beside the dashboard
+  const make = () => {
+    const changes: string[] = []
+    const t = setup(undefined, undefined, BASE, (db) => ({
+      appsDomain: APPS,
+      siteAccess: new SiteAccess(db),
+      host: { setVisibility: async (slug: string, v: string) => (changes.push(`${slug} ${v}`), { ok: true, instances: [slug] }) },
+    }))
+    t.data.hostedHere = () => true
+    return { ...t, changes }
+  }
+  // Traefik's forwardAuth call: Host is the engine, the visitor's host and path come as headers.
+  const auth = (t: ReturnType<typeof make>, site: string, uri: string, cookie?: string) =>
+    t.app.inject({ url: '/_site/auth', headers: { host: 'agents:3000', 'x-forwarded-host': site, 'x-forwarded-uri': uri, ...(cookie ? { cookie } : {}) } })
+  const save = (t: ReturnType<typeof make>, cookie: string, visibility: string) =>
+    t.app.inject({ method: 'POST', url: '/api/project/p-yy/settings', headers: { cookie }, payload: { architect: 'on-active', build: 'after-architect', visibility } })
+
+  it('an admin switches a site between public, private and unpublished; it goes to the host-runner', async () => {
+    const t = make()
+    const cookie = t.cookieOf(await t.signIn(OWNER))
+    const got = (await t.app.inject({ url: '/api/project/p-yy/settings', headers: { cookie } })).json()
+    expect(got).toMatchObject({ visibility: 'public', hostedHere: true, canSetVisibility: true })
+    expect((await save(t, cookie, 'private')).json().message).toContain('Site: private')
+    expect((await save(t, cookie, 'unpublished')).json().message).toContain('Site: unpublished')
+    expect((await save(t, cookie, 'public')).json().message).toContain('Site: public')
+    expect(t.changes).toEqual(['yachtyo private', 'yachtyo unpublished', 'yachtyo public'])
+    expect((await save(t, cookie, 'hidden')).statusCode).toBe(400)
+    // Not hosted on this machine: refused, nothing changes.
+    t.data.hostedHere = () => false
+    expect((await save(t, cookie, 'private')).json().error).toContain("isn't hosted on this machine")
+    expect(t.changes).toHaveLength(3)
+  })
+
+  it('a project owner who is not an admin cannot change who sees the site', async () => {
+    const t = make()
+    t.tools.registerUser(OWNER, 'pat@example.com')
+    await t.tools.grantProject(OWNER, 'pat@example.com', 'YachtYo')
+    t.store.setProjectOwner('p-yy', 'pat@example.com', OWNER)
+    const pat = t.cookieOf(await t.signIn('pat@example.com'))
+    // The project owner can open settings (gates, environments) but not change the site's visibility.
+    expect((await t.app.inject({ url: '/api/project/p-yy/settings', headers: { cookie: pat } })).json()).toMatchObject({ canSetVisibility: false })
+    const r = await save(t, pat, 'private')
+    expect(r.statusCode).toBe(403)
+    expect(r.json().error).toContain('Only the owner or an admin')
+    expect(t.changes).toEqual([])
+  })
+
+  it('public sites pass, unpublished sites are 404 for everyone, and the check is not reachable through the dashboard address', async () => {
+    const t = make()
+    expect((await auth(t, `yachtyo.${APPS}`, '/')).statusCode).toBe(204)
+    t.db.prepare("UPDATE projects SET visibility = 'unpublished' WHERE ado_project_id = 'p-yy'").run()
+    expect((await auth(t, `yachtyo.${APPS}`, '/')).statusCode).toBe(404)
+    const owner = t.cookieOf(await t.signIn(OWNER))
+    expect((await auth(t, `yachtyo.${APPS}`, '/', owner)).statusCode).toBe(404) // signed in or not
+    expect((await auth(t, `nope.${APPS}`, '/')).statusCode).toBe(404)
+    expect((await t.app.inject({ url: '/_site/auth', headers: { host: 'agents.example.com', 'x-forwarded-host': `yachtyo.${APPS}` } })).statusCode).toBe(404)
+  })
+
+  it('private: sign in on the dashboard, come back to the page, with a cookie for that site only', async () => {
+    const t = make()
+    t.db.prepare("UPDATE projects SET visibility = 'private' WHERE ado_project_id = 'p-yy'").run()
+    const site = `yachtyo.${APPS}`
+    // 1. No site cookie: off to the dashboard's site sign-in, remembering the page.
+    const first = await auth(t, site, '/boats?id=3')
+    expect(first.statusCode).toBe(302)
+    expect(first.headers.location).toBe(`${BASE}/_site/login?host=${encodeURIComponent(site)}&next=${encodeURIComponent('/boats?id=3')}`)
+    // 2. Not signed in to the dashboard: remember the site, show sign-in.
+    const login = await t.app.inject({ url: new URL(String(first.headers.location)).pathname + new URL(String(first.headers.location)).search })
+    expect(login.headers.location).toBe('/')
+    const ret = String(login.headers['set-cookie']).split(';')[0]!
+    expect(ret).toMatch(/^tsa_return=/)
+    // 3. Signed in: the dashboard root sends them back to the site sign-in, which issues a ticket.
+    const session = t.cookieOf(await t.signIn(OWNER))
+    const back = await t.app.inject({ url: '/', headers: { cookie: `${session}; ${ret}` } })
+    expect(back.statusCode).toBe(302)
+    const toSite = await t.app.inject({ url: String(back.headers.location), headers: { cookie: session } })
+    expect(toSite.statusCode).toBe(302)
+    const ticketUrl = new URL(String(toSite.headers.location))
+    expect(ticketUrl.host).toBe(site)
+    expect(ticketUrl.pathname).toBe('/_tonka/auth')
+    // 4. The site's host swaps the ticket for its own cookie and goes back to the page.
+    const swap = await auth(t, site, ticketUrl.pathname + ticketUrl.search)
+    expect(swap.statusCode).toBe(302)
+    expect(swap.headers.location).toBe(`https://${site}/boats?id=3`) // absolute: Traefik would resolve a relative one against agents:3000
+    const siteCookie = String(swap.headers['set-cookie']).split(';')[0]!
+    expect(String(swap.headers['set-cookie'])).toMatch(/^tsa_site=[^;]+; Path=\/; HttpOnly; Secure; SameSite=Lax/)
+    expect(String(swap.headers['set-cookie'])).not.toContain('Domain=')
+    // 5. With the cookie the site opens; the ticket can't be used twice; the cookie doesn't open other sites.
+    expect((await auth(t, site, '/boats', siteCookie)).statusCode).toBe(200)
+    expect((await auth(t, site, ticketUrl.pathname + ticketUrl.search)).statusCode).toBe(403)
+    t.db.prepare("UPDATE projects SET visibility = 'private' WHERE ado_project_id = 'p-erp'").run()
+    expect((await auth(t, `erp-anchor.${APPS}`, '/', siteCookie)).statusCode).toBe(302)
+    // The dashboard's own session cookie is never accepted by a site.
+    expect((await auth(t, site, '/', session)).statusCode).toBe(302)
+  })
+
+  it('private: someone signed in without access to the project is refused', async () => {
+    const t = make()
+    t.db.prepare("UPDATE projects SET visibility = 'private' WHERE ado_project_id = 'p-yy'").run()
+    t.tools.registerUser(OWNER, 'joe@example.com')
+    await t.tools.grantProject(OWNER, 'joe@example.com', 'ERP Anchor')
+    const joe = t.cookieOf(await t.signIn('joe@example.com'))
+    const r = await t.app.inject({ url: `/_site/login?host=${encodeURIComponent(`yachtyo.${APPS}`)}&next=/`, headers: { cookie: joe } })
+    expect(r.statusCode).toBe(403)
+    expect(r.body).toContain('has no access to YachtYo')
+    // Only paths on the site itself, never another host.
+    const owner = t.cookieOf(await t.signIn(OWNER))
+    const evil = await t.app.inject({ url: `/_site/login?host=${encodeURIComponent(`yachtyo.${APPS}`)}&next=${encodeURIComponent('//evil.example.com/x')}`, headers: { cookie: owner } })
+    const tk = new URL(String(evil.headers.location))
+    expect((await auth(t, `yachtyo.${APPS}`, tk.pathname + tk.search)).headers.location).toBe(`https://yachtyo.${APPS}/`)
   })
 })

@@ -111,8 +111,20 @@ export function normalizeCompose(raw: unknown, opts: { projectDir: string; compo
   }
 }
 
-export function traefikRoute(slug: string, domain: string): string {
+// Who can see a site (set on the dashboard): public = anyone; private = people signed in
+// to the dashboard with access to the project (Traefik asks the engine, forwardAuth);
+// unpublished = nobody (no route, so 404; the app keeps running).
+export type Visibility = 'public' | 'private' | 'unpublished'
+export const visibilityOf = (v: unknown): Visibility => {
+  if (v === undefined || v === null || v === '' || v === 'public') return 'public'
+  if (v === 'private' || v === 'unpublished') return v
+  throw new ComposeError('visibility must be public, private or unpublished')
+}
+
+// The Traefik route for a public or private site (unpublished sites get none).
+export function traefikRoute(slug: string, domain: string, visibility: Visibility = 'public', authUrl = 'http://agents:3000/_site/auth'): string {
   const host = `${slug}.${domain}`
+  const gate = visibility === 'private'
   return [
     'http:',
     '  routers:',
@@ -120,6 +132,7 @@ export function traefikRoute(slug: string, domain: string): string {
     `      rule: "Host(\`${host}\`)"`,
     `      service: ${slug}`,
     '      entryPoints: [web]',
+    ...(gate ? [`      middlewares: [${slug}-gate]`, '  middlewares:', `    ${slug}-gate:`, '      forwardAuth:', `        address: "${authUrl}"`, '        trustForwardHeader: true'] : []),
     '  services:',
     `    ${slug}:`,
     '      loadBalancer:',

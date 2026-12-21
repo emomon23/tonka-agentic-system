@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { mkdir, readdir } from 'node:fs/promises'
+import { mkdir, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { withLock, repoKey } from '../util/locks.js'
 import { run, type ExecResult } from '../util/exec.js'
@@ -46,6 +46,12 @@ export interface Git {
   readAtRef?(dir: string, ref: string, path: string): Promise<string | null>
   // Files the branch checked out in `wt` changes compared with origin/<base>.
   diffFiles?(wt: string, base: string): Promise<string[]>
+  // `git diff --numstat` of the branch in `wt` against origin/<base> (for reporting).
+  diffNumstat?(wt: string, base: string): Promise<string>
+  // Commits one file onto <base> directly (fetch, detached scratch worktree, commit, push),
+  // e.g. a dashboard change to .agents/project.yaml. Returns the new sha, or null if the
+  // file already had that content.
+  commitFileToBase?(dir: string, base: string, path: string, content: string, message: string, scratchPath: string): Promise<string | null>
   // Promotion (src/deploy): the release worktree at `path`, detached at `sha` (created if
   // missing). Production is built from it, so staging keeps using the main folder.
   checkoutRelease?(dir: string, path: string, sha: string): Promise<void>
@@ -255,6 +261,36 @@ export function createGit(auth: { args: string[]; secrets: string[] } = { args: 
     async diffFiles(wt, base) {
       const out = await git(wt, ['diff', '--name-only', '--no-renames', `origin/${base}...HEAD`])
       return out.stdout.split('\n').map((l) => l.trim()).filter(Boolean)
+    },
+
+    async diffNumstat(wt, base) {
+      return (await git(wt, ['diff', '--numstat', '--no-renames', `origin/${base}...HEAD`])).stdout
+    },
+
+    async commitFileToBase(dir, base, path, content, message, scratchPath) {
+      // (Each git command takes the repo lock itself; callers serialize with the ship lane.)
+      for (let attempt = 1; ; attempt++) {
+        await git(dir, ['fetch', 'origin', base], true)
+        await git(dir, ['worktree', 'remove', '--force', scratchPath]).catch(() => undefined)
+        await git(dir, ['worktree', 'add', '--detach', scratchPath, `origin/${base}`])
+        try {
+          const file = join(scratchPath, path)
+          await mkdir(join(file, '..'), { recursive: true })
+          await writeFile(file, content)
+          await git(scratchPath, ['add', '--', path])
+          if (!(await git(scratchPath, ['status', '--porcelain'])).stdout.trim()) return null
+          await git(scratchPath, ['commit', '-m', message])
+          const sha = (await git(scratchPath, ['rev-parse', 'HEAD'])).stdout.trim()
+          try {
+            await git(scratchPath, ['push', 'origin', `HEAD:refs/heads/${base}`], true)
+            return sha
+          } catch (e) {
+            if (attempt >= 3) throw e // someone pushed meanwhile: start again from the new tip
+          }
+        } finally {
+          await git(dir, ['worktree', 'remove', '--force', scratchPath]).catch(() => undefined)
+        }
+      }
     },
 
     async changedFiles(dir) {

@@ -41,6 +41,7 @@ export function storyFromWorkItem(wi: WorkItem): Story {
     stateKind: stateKindOf(state),
     tags: tagsOf(f['System.Tags']),
     assignee: identityOf(f['System.AssignedTo']),
+    createdBy: identityOf(f['System.CreatedBy']),
     createdAt: typeof f['System.CreatedDate'] === 'string' ? f['System.CreatedDate'] : undefined,
     parentIds: relatedIds(wi, LINK.parent),
     childIds: relatedIds(wi, LINK.child),

@@ -7,16 +7,27 @@ export interface HostRunner {
   purge?(slug: string): Promise<{ ok: boolean; output?: string }>
   // A ticket for host-runner's /exec: run commands of these images in `root` only.
   execTicket?(root: string, images: string[]): Promise<{ url: string; ticket: string }>
+  // Who can see the project's site (rewrites the routes of its running instances).
+  setVisibility?(slug: string, visibility: Visibility): Promise<{ ok: boolean; instances: string[] }>
 }
 
-export function createHostRunner(baseUrl: string, token: string | undefined, fetchImpl: typeof fetch = fetch): HostRunner {
+export type Visibility = 'public' | 'private' | 'unpublished'
+export const VISIBILITIES = ['public', 'private', 'unpublished'] as const
+
+// visibilityOf: the project's setting, sent with every deploy so a redeploy keeps it.
+export function createHostRunner(
+  baseUrl: string,
+  token: string | undefined,
+  fetchImpl: typeof fetch = fetch,
+  visibilityOf: (slug: string) => Visibility = () => 'public',
+): HostRunner {
   return {
     async deploy(slug, env) {
       if (!token) throw new Error('HOST_RUNNER_TOKEN is not set')
       const res = await fetchImpl(`${baseUrl}/deploy`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify(env ? { slug, env } : { slug }),
+        body: JSON.stringify({ slug, ...(env ? { env } : {}), visibility: visibilityOf(slug) }),
         signal: AbortSignal.timeout(20 * 60_000),
       })
       const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; url?: string; output?: string }
@@ -34,6 +45,18 @@ export function createHostRunner(baseUrl: string, token: string | undefined, fet
       const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; ticket?: string }
       if (!res.ok || !body.ok || !body.ticket) throw new Error(`host-runner exec-ticket failed (${res.status}): ${body.error ?? 'unknown error'}`)
       return { url: baseUrl, ticket: body.ticket }
+    },
+    async setVisibility(slug, visibility) {
+      if (!token) throw new Error('HOST_RUNNER_TOKEN is not set')
+      const res = await fetchImpl(`${baseUrl}/visibility`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ slug, visibility }),
+        signal: AbortSignal.timeout(60_000),
+      })
+      const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; instances?: string[] }
+      if (!res.ok || !body.ok) throw new Error(`host-runner could not change the site's visibility (${res.status}): ${body.error ?? 'unknown error'}`)
+      return { ok: true, instances: body.instances ?? [] }
     },
     async purge(slug) {
       if (!token) throw new Error('HOST_RUNNER_TOKEN is not set')

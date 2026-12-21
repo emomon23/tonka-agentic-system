@@ -27,6 +27,7 @@ export interface JiraIssue {
     status?: { name: string; statusCategory?: { key: string } }
     labels?: string[]
     assignee?: JiraUser | null
+    reporter?: JiraUser | null
     created?: string
     updated?: string
     project?: { id: string; key: string; name: string }
@@ -145,7 +146,7 @@ export function createJiraApi(opts: { baseUrl: string; email: string; token: str
     getIssue: (k) =>
       call<JiraIssue>(
         'GET',
-        `/rest/api/2/issue/${enc(k)}?expand=renderedFields&fields=summary,description,issuetype,status,labels,assignee,created,updated,project,parent,subtasks,issuelinks`,
+        `/rest/api/2/issue/${enc(k)}?expand=renderedFields&fields=summary,description,issuetype,status,labels,assignee,reporter,created,updated,project,parent,subtasks,issuelinks`,
         undefined,
         true,
       ),

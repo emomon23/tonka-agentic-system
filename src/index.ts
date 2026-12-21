@@ -6,6 +6,8 @@ import { checkAdoWebhooks, type HookClient } from './ado/hookcheck.js'
 import { runAgent } from './agents/run.js'
 import { runBootstrap } from './bootstrap/index.js'
 import { createGit } from './bootstrap/git.js'
+import { createProjectRepoSettings } from './project/settings.js'
+import { SiteAccess, visibilityOfRow } from './hosting/siteAccess.js'
 import { createAdoReposHost } from './githost/adoRepos.js'
 import { combineHosts } from './githost/combine.js'
 import { createGithubHost } from './githost/github.js'
@@ -159,7 +161,8 @@ async function main() {
     return name && url.replace(/\.git$/i, '').replace(/\/+$/, '').toLowerCase() === codeHost.urlFor(name).toLowerCase() ? `${codeHost.owner}/${name}` : null
   }
   const git = createGit(codeHost.gitAuth(), { name: cfg.GIT_AUTHOR_NAME, email: cfg.GIT_AUTHOR_EMAIL })
-  const host = createHostRunner(cfg.HOST_RUNNER_URL, cfg.HOST_RUNNER_TOKEN)
+  // Every deploy carries the project's site visibility (public / private / unpublished).
+  const host = createHostRunner(cfg.HOST_RUNNER_URL, cfg.HOST_RUNNER_TOKEN, fetch, (slug) => visibilityOfRow(registry.getBySlug(slug)))
   const stacks = loadStacks(stackDirs(cfg))
   const toolchain =
     cfg.TOOLCHAIN_CHECK === 'on'
@@ -498,7 +501,7 @@ async function main() {
             remove: (id: string) => teamStore!.removeWorker(id),
           }
         : undefined
-      registerPortal(a, { store, tools, data: new PortalData(db, registry, ado, cfg.APPS_DOMAIN), registry, worker, log, baseUrl: cfg.PUBLIC_BASE_URL, adoOrg: cfg.ADO_ORG ?? '', providers, team: teamView, environments: environmentsOf, password: ownerPassword })
+      registerPortal(a, { store, tools, data: new PortalData(db, registry, ado, cfg.APPS_DOMAIN), registry, worker, log, baseUrl: cfg.PUBLIC_BASE_URL, adoOrg: cfg.ADO_ORG ?? '', providers, team: teamView, environments: environmentsOf, password: ownerPassword, projectRepo: createProjectRepoSettings(git, registry), host, appsDomain: cfg.APPS_DOMAIN, siteAccess: new SiteAccess(db) })
       if (teamStore) {
         registerTeamApi(a, {
           store: teamStore,

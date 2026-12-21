@@ -13,6 +13,10 @@ import { checkPasswordLogin, passwordForm, type PasswordLogin } from '../connect
 import { brand } from '../brand.js'
 import type { TeamStatus } from '../team/server.js'
 import { teamPageHtml } from './team.js'
+import { linksSchema, type ProjectRepoSettings } from '../project/settings.js'
+import { reportCsv } from './report.js'
+import { VISIBILITIES, type HostRunner, type Visibility } from '../hosting/client.js'
+import { projectForHost, safeNext, SITE_COOKIE, SITE_SESSION_TTL_MS, TICKET_PATH, visibilityOfRow, type SiteAccess } from '../hosting/siteAccess.js'
 
 // The web portal at the site root: sign in with Google or Microsoft (same users and
 // project access as the Claude connector), see every story's agents, timings, costs,
@@ -32,6 +36,12 @@ export interface PortalDeps {
   password?: PasswordLogin
   // What is deployed where (staging, production) per project.
   environments?: (projectId: string) => Environments
+  // The PR gate, kept in each project's repo (.agents/project.yaml merge.mode).
+  projectRepo?: ProjectRepoSettings
+  // Sites hosted on this machine (<slug>.<appsDomain>): who can see them.
+  host?: Pick<HostRunner, 'setVisibility'>
+  appsDomain?: string
+  siteAccess?: SiteAccess
   // Team server only: the Team page (workers, leases, join codes, reassign).
   team?: {
     status: () => Promise<TeamStatus>
@@ -48,6 +58,9 @@ const cookieValue = (req: FastifyRequest, name: string): string | undefined => {
   }
   return undefined
 }
+
+// Remembers the private site a visitor was going to while they sign in.
+const RETURN_COOKIE = 'tsa_return'
 
 export function registerPortal(app: FastifyInstance, d: PortalDeps): void {
   const base = d.baseUrl.replace(/\/$/, '')
@@ -112,6 +125,13 @@ export function registerPortal(app: FastifyInstance, d: PortalDeps): void {
 
   app.get('/', async (req, reply) => {
     const u = signedIn(req)
+    // Signed in on the way to a private site: back to it.
+    const back = cookieValue(req, RETURN_COOKIE)
+    if (u && back) {
+      const [h, ...rest] = decodeURIComponent(back).split(' ')
+      reply.header('Set-Cookie', `${RETURN_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`)
+      if (h) return reply.redirect(`/_site/login?host=${encodeURIComponent(h)}&next=${encodeURIComponent(rest.join(' '))}`, 302)
+    }
     if (!u) {
       // Signed in, but removed since: say so instead of a bare sign-in page.
       const token = cookieValue(req, SESSION_COOKIE)
@@ -182,6 +202,13 @@ export function registerPortal(app: FastifyInstance, d: PortalDeps): void {
     }
   }
   const projectName = (id: string) => d.registry.get(id)?.name
+  // A dashboard user who can see this project (the owner sees all).
+  const mayView = (email: string, projectId: string) => {
+    const u = d.store.activeUser(email)
+    return !!u && (u.role === 'owner' || d.store.grantedProjectIds(u.email).includes(projectId))
+  }
+  // Owner, admins and the project's owner change a project's settings.
+  const canEdit = (u: User, projectId: string) => u.role === 'owner' || u.role === 'admin' || (u.role !== 'client' && d.store.projectRole(u.email, projectId) === 'owner')
 
   app.get('/api/state', async (req, reply) => {
     const u = await api(req, reply)
@@ -195,7 +222,8 @@ export function registerPortal(app: FastifyInstance, d: PortalDeps): void {
       team: !!d.team,
       projects: d.data.projects(scope).map((p) => ({
         ...p,
-        canEditTriggers: u.role === 'owner' || u.role === 'admin' || d.store.projectRole(u.email, p.id) === 'owner',
+        repoUrl: u.role === 'client' ? null : p.repoUrl,
+        canEditTriggers: canEdit(u, p.id),
         envs: u.role === 'client' ? undefined : d.environments?.(p.id),
       })),
       stories: d.data.stories(scope),
@@ -273,6 +301,161 @@ export function registerPortal(app: FastifyInstance, d: PortalDeps): void {
       return act(reply, () => d.tools.setProjectTriggers(u.email, name, { architect, assignee, build }))
     },
   )
+
+  // Project settings (⚙): the gates (architect, dev & QA, PR) and environment links.
+  app.get<{ Params: { projectId: string } }>('/api/project/:projectId/settings', async (req, reply) => {
+    const u = await api(req, reply)
+    if (!u) return
+    const p = d.data.projects(scopeOf(u)).find((x) => x.id === req.params.projectId)
+    if (!p) return reply.code(404).send({ error: 'Unknown project.' })
+    if (!canEdit(u, p.id)) return reply.code(403).send({ error: "Only the owner, an admin or the project's owner can change its settings." })
+    let mergeMode: 'pr' | 'auto' | null = null
+    let mergeError: string | null = d.projectRepo ? null : 'Not available on this server.'
+    if (d.projectRepo) {
+      try {
+        mergeMode = await d.projectRepo.mergeMode(p.id)
+      } catch (e) {
+        mergeError = (e as Error).message
+      }
+    }
+    return {
+      triggers: p.triggers,
+      triggersText: p.triggersText,
+      links: p.links,
+      mergeMode,
+      mergeError,
+      visibility: p.visibility,
+      hostedHere: p.hostedHere && !!d.host?.setVisibility,
+      canSetVisibility: u.role === 'owner' || u.role === 'admin',
+    }
+  })
+
+  app.post<{ Params: { projectId: string }; Body: { architect?: unknown; assignee?: unknown; build?: unknown; mergeMode?: unknown; links?: unknown; visibility?: unknown } }>(
+    '/api/project/:projectId/settings',
+    async (req, reply) => {
+      const u = await api(req, reply)
+      if (!u) return
+      const name = projectName(req.params.projectId)
+      if (!name) return reply.code(404).send({ error: 'Unknown project.' })
+      if (!canEdit(u, req.params.projectId)) return reply.code(403).send({ error: "Only the owner, an admin or the project's owner can change its settings." })
+      const b = req.body ?? {}
+      const architect = (ARCHITECT_ON as readonly string[]).includes(String(b.architect)) ? (b.architect as ArchitectOn) : undefined
+      const build = (BUILD_ON as readonly string[]).includes(String(b.build)) ? (b.build as BuildOn) : undefined
+      if (!architect || !build) return reply.code(400).send({ error: 'Choose both an architect gate and a dev & QA gate.' })
+      const mergeMode = b.mergeMode === 'pr' || b.mergeMode === 'auto' ? b.mergeMode : b.mergeMode === undefined || b.mergeMode === null ? undefined : 'bad'
+      if (mergeMode === 'bad') return reply.code(400).send({ error: 'The PR gate is on (pr) or off (auto).' })
+      let links: { name: string; url: string }[] | undefined
+      if (b.links !== undefined) {
+        const r = linksSchema.safeParse(b.links)
+        if (!r.success) return reply.code(400).send({ error: r.error.issues[0]?.message ?? 'Check the environment links.' })
+        links = r.data
+      }
+      if (mergeMode && !d.projectRepo) return reply.code(501).send({ error: 'The PR gate cannot be changed on this server.' })
+      const row = d.registry.get(req.params.projectId)!
+      let visibility: Visibility | undefined
+      if (b.visibility !== undefined && b.visibility !== null && b.visibility !== visibilityOfRow(row)) {
+        if (!(VISIBILITIES as readonly unknown[]).includes(b.visibility)) return reply.code(400).send({ error: 'The site is public, private or unpublished.' })
+        if (u.role !== 'owner' && u.role !== 'admin') return reply.code(403).send({ error: 'Only the owner or an admin can change who sees the site.' })
+        if (!d.host?.setVisibility || !d.data.hostedHere(row.folder, row.slug)) {
+          return reply.code(400).send({ error: `${name}'s site isn't hosted on this machine, so who can see it is set where it is hosted.` })
+        }
+        visibility = b.visibility as Visibility
+      }
+      const assignee = typeof b.assignee === 'string' ? b.assignee.slice(0, 200) : ''
+      return act(reply, async () => {
+        const out = [await d.tools.setProjectTriggers(u.email, name, { architect, assignee, build })]
+        if (links) {
+          d.registry.update(req.params.projectId, { links: links.length ? JSON.stringify(links) : null })
+          d.store.audit(u.email, 'set_project_links', name, links.map((l) => `${l.name}=${l.url}`).join(' ').slice(0, 500) || 'none')
+          out.push(links.length ? `Environments: ${links.map((l) => l.name).join(', ')}.` : 'No environment links.')
+        }
+        if (visibility) {
+          const r = await d.host!.setVisibility!(row.slug, visibility)
+          d.registry.update(req.params.projectId, { visibility: visibility === 'public' ? null : visibility })
+          d.store.audit(u.email, 'set_site_visibility', name, visibility)
+          out.push(
+            visibility === 'public'
+              ? 'Site: public, anyone can open it.'
+              : visibility === 'private'
+                ? 'Site: private, only people signed in to the dashboard with access to this project can open it.'
+                : 'Site: unpublished, nobody can open it (404); the app keeps running.',
+          )
+          if (!r.instances.length) out.push('(The app is not running right now; the setting applies when it is next deployed.)')
+        }
+        if (mergeMode) {
+          try {
+            out.push(await d.projectRepo!.setMergeMode(req.params.projectId, mergeMode, u.email))
+            d.store.audit(u.email, 'set_pr_gate', name, mergeMode)
+          } catch (e) {
+            throw new ToolError(`${out.join(' ')} The PR gate was not changed: ${(e as Error).message}`)
+          }
+        }
+        return out.join(' ')
+      })
+    },
+  )
+
+  // ---- private sites (forwardAuth from Traefik; see src/hosting/siteAccess.ts) -----------
+  const siteAccess = d.siteAccess
+  if (siteAccess) {
+    // Sites are served like the dashboard: https behind the tunnel (http only for a local http base).
+    const siteScheme = new URL(base).protocol
+    const notFound = (reply: FastifyReply) => reply.code(404).type('text/plain').send('404 page not found')
+    // Traefik asks on every request to a private site: 2xx lets it through; anything else
+    // is sent back to the visitor as is (sign-in redirect, 404, or the cookie hand-over).
+    app.get('/_site/auth', async (req, reply) => {
+      // Only Traefik's internal call (Host: agents:3000; it copies the visitor's other
+      // headers), never through the dashboard's public address.
+      const via = String(req.headers.host ?? '').toLowerCase()
+      if (via === host || via === `www.${host}`) return notFound(reply)
+      const site = String(req.headers['x-forwarded-host'] ?? '').toLowerCase().split(',')[0]!.trim()
+      const uri = String(req.headers['x-forwarded-uri'] ?? '/')
+      const p = projectForHost(d.registry, site, d.appsDomain)
+      if (!p) return notFound(reply)
+      const v = visibilityOfRow(p)
+      if (v === 'public') return reply.code(204).send()
+      if (v === 'unpublished') return notFound(reply)
+      const url = new URL(uri, 'http://site')
+      if (url.pathname === TICKET_PATH) {
+        const t = siteAccess.redeemTicket(url.searchParams.get('ticket') ?? '', site)
+        if (!t || !mayView(t.email, p.ado_project_id)) return reply.code(403).type('text/plain').send('This link has expired. Open the site again to sign in.')
+        const cookie = `${SITE_COOKIE}=${siteAccess.createSession(site, t.email)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SITE_SESSION_TTL_MS / 1000}`
+        // Absolute: Traefik resolves a relative Location against the auth address (agents:3000).
+        return reply.header('Set-Cookie', cookie).header('Cache-Control', 'no-store').redirect(`${siteScheme}//${site}${t.next}`, 302)
+      }
+      const st = cookieValue(req, SITE_COOKIE)
+      const email = st ? siteAccess.sessionEmail(st, site) : null
+      if (email && mayView(email, p.ado_project_id)) return reply.code(200).send()
+      return reply.header('Cache-Control', 'no-store').redirect(`${base}/_site/login?host=${encodeURIComponent(site)}&next=${encodeURIComponent(safeNext(uri))}`, 302)
+    })
+
+    // On the dashboard: sign in if needed, check access, then hand the site a ticket.
+    app.get<{ Querystring: { host?: string; next?: string } }>('/_site/login', async (req, reply) => {
+      const host = String(req.query.host ?? '').toLowerCase()
+      const next = safeNext(req.query.next)
+      const p = projectForHost(d.registry, host, d.appsDomain)
+      if (!p || visibilityOfRow(p) !== 'private') return html(reply, signInPage('That site is not available.'), 404)
+      const u = signedIn(req)
+      if (!u) {
+        const back = encodeURIComponent(`${host} ${next}`)
+        return reply.header('Set-Cookie', `${RETURN_COOKIE}=${back}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=900`).redirect('/', 302)
+      }
+      if (!mayView(u.email, p.ado_project_id)) {
+        return html(reply, signInPage(`${u.email} has no access to ${p.name}. Ask the owner to grant it.`), 403)
+      }
+      d.store.audit(u.email, 'site_login', p.name, host)
+      return reply.redirect(`${siteScheme}//${host}${TICKET_PATH}?ticket=${siteAccess.issueTicket(host, u.email, next)}`, 302)
+    })
+  }
+
+  // Reporting: one row per story with its numbers (owner and admins).
+  app.get('/api/report.csv', async (req, reply) => {
+    const u = await api(req, reply)
+    if (!u) return
+    if (u.role !== 'owner' && u.role !== 'admin') return reply.code(403).send({ error: 'Only the owner or an admin can download the report.' })
+    reply.header('content-type', 'text/csv; charset=utf-8').header('content-disposition', 'attachment; filename="stories-report.csv"')
+    return reportCsv(d.data.stories(scopeOf(u), 5000))
+  })
 
   app.post<{ Body: { draining?: unknown } }>('/api/drain', async (req, reply) => {
     const u = await api(req, reply)

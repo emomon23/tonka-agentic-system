@@ -90,6 +90,16 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
 .trig .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .proj .tt{color:var(--muted);font-size:12px}
 .site a{white-space:nowrap}
+.pbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:0 0 10px}
+.pbar select{min-width:200px;font-weight:600}
+.plinks{display:flex;gap:6px 14px;flex-wrap:wrap;align-items:center}
+.plinks a{white-space:nowrap}
+.pbar .sp{flex:1}
+.pactions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.pactions button{padding:3px 10px;font-size:13px}
+.gear{font-size:16px;line-height:1;padding:3px 9px}
+.trig h4{font-size:13px;margin:6px 0 0}
+.env{display:grid;grid-template-columns:minmax(90px,160px) 1fr auto;gap:6px;margin-bottom:6px}
 .banner{background:var(--warnbg);color:var(--warn);border-radius:8px;padding:8px 12px;margin-bottom:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 @media (max-width:700px){header,main{padding-left:16px;padding-right:16px}.hide-sm{display:none}}
 </style>
@@ -106,12 +116,15 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
 <main>
   <div id="banner"></div>
   <div class="tiles" id="tiles"></div>
-  <div class="projects" id="projects"></div>
-  <div id="trigform"></div>
-  <div class="bar">
-    <input type="search" id="q" placeholder="Search story number, title, project, agent or error" aria-label="Search">
+  <div class="pbar">
     <select id="fproject" aria-label="Project"><option value="">All projects</option></select>
-    <span id="fsite" class="site"></span>
+    <span id="plinks" class="plinks"></span>
+    <span class="sp"></span>
+    <span id="pactions" class="pactions"></span>
+  </div>
+  <div id="settings"></div>
+  <div class="bar">
+    <input type="search" id="q" placeholder="Search story number, title, project, person, agent or error" aria-label="Search">
     <select id="fstatus" aria-label="Status">
       <option value="">Any status</option>
       <option value="active">Running or queued</option>
@@ -122,10 +135,10 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
   </div>
   <div class="wrap"><table>
     <thead><tr>
-      <th>Story</th><th>Title</th><th>Project</th><th>Status</th><th>Agent</th><th>Deployed</th>
+      <th>Story</th><th>Title</th><th>Project</th><th class="hide-sm">Created by</th><th>Assigned to</th><th>Status</th><th>Agent</th><th>Deployed</th>
       <th class="hide-sm">Created</th><th class="hide-sm">Started</th><th>Updated</th><th class="num cost">Cost</th>
     </tr></thead>
-    <tbody id="rows"><tr><td colspan="10" class="empty">Loading...</td></tr></tbody>
+    <tbody id="rows"><tr><td colspan="12" class="empty">Loading...</td></tr></tbody>
   </table></div>
 </main>
 <div id="toast" role="status"></div>
@@ -173,6 +186,19 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
     if (/^[a-z]+:/.test(s.projectId || '') || !state.org) return '/open/' + encodeURIComponent(s.projectId) + '/' + s.workItemId;
     return 'https://dev.azure.com/' + encodeURIComponent(state.org) + '/' + encodeURIComponent(s.project) + '/_workitems/edit/' + s.workItemId;
   }
+  // The project's page in its tracker (Azure DevOps; other trackers have no project link here).
+  function trackerUrl(p) {
+    if (/^[a-z]+:/.test(p.id) || !state.org) return '';
+    return 'https://dev.azure.com/' + encodeURIComponent(state.org) + '/' + encodeURIComponent(p.name);
+  }
+  var span = function (ms) {
+    if (ms == null || !(ms >= 0)) return '';
+    var s = Math.round(ms / 1000);
+    if (s < 60) return s + 's'; if (s < 3600) return Math.floor(s / 60) + 'm';
+    if (s < 86400) return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
+    return Math.floor(s / 86400) + 'd ' + Math.floor((s % 86400) / 3600) + 'h';
+  };
+  var num = function (n) { return n ? Number(n).toLocaleString() : '0' };
   function deployCell(s) {
     if (s.deploy) {
       var ok = s.deploy.conclusion === 'success' || s.deploy.conclusion === 'no-workflow' || s.deploy.conclusion === 'skipped';
@@ -197,7 +223,7 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
     if (fs === 'shipped' && ['shipped', 'pr-open'].indexOf(s.status) < 0) return false;
     if (fs === 'planned' && s.status !== 'planned') return false;
     if (!q) return true;
-    var hay = ['#' + s.workItemId, String(s.workItemId), s.title, s.project, s.status, LABEL[s.status], s.current, s.lastStep, s.error, s.branch]
+    var hay = ['#' + s.workItemId, String(s.workItemId), s.title, s.project, s.createdBy, s.assignedTo, s.status, LABEL[s.status], s.current, s.lastStep, s.error, s.branch]
       .concat(s.steps.map(function (x) { return x.name + ' ' + (x.error || '') })).join(' ').toLowerCase();
     return q.split(/ +/).every(function (w) { return hay.indexOf(w) >= 0 });
   }
@@ -227,43 +253,61 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
       ? '<div class="banner"><b>Draining:</b> running stories finish, nothing new starts (usually before a restart).' + (admin ? ' <button data-act="undrain">Stop draining</button>' : '') + '</div>'
       : '');
     $('teamlink').hidden = !(state.team && admin);
-    $('projects').innerHTML = state.projects.map(function (p) {
-      return '<span class="proj" title="' + esc(p.triggersText || '') + '"><span>' + esc(p.name) + '</span>' + (p.demo ? ' <span class="badge s-demo">demo</span>' : '') + (p.status !== 'active' ? ' <span class="badge s-' + (p.status === 'failed' ? 'failed' : 'running') + '">' + esc(p.status) + '</span>' : '') +
-        (p.paused ? ' <span class="badge s-held">paused</span><button data-act="resume" data-p="' + esc(p.id) + '">Resume</button>'
-                  : '<button data-act="pause" data-p="' + esc(p.id) + '">Pause</button>') +
-        (p.canEditTriggers && p.status === 'active' ? '<button data-act="triggers" data-p="' + esc(p.id) + '" aria-label="Triggers for ' + esc(p.name) + '">Triggers</button>' : '') +
-        (p.envs && p.envs.staging ? ' <span class="muted" title="staging ' + esc(p.envs.staging.sha) + (p.envs.production ? ', production ' + esc(p.envs.production.sha) : '') + '">' +
-          (p.envs.production && p.envs.production.sha.indexOf(p.envs.staging.sha.slice(0, 7)) === 0 ? 'staging = production' : 'staging ' + esc(p.envs.staging.sha.slice(0, 8)) + (p.envs.production ? ', production ' + esc(p.envs.production.sha.slice(0, 8)) : ', nothing in production yet')) + '</span>' +
-          (p.canEditTriggers && !(p.envs.production && p.envs.production.sha.indexOf(p.envs.staging.sha.slice(0, 7)) === 0) ? '<button data-act="promote" data-p="' + esc(p.id) + '" data-sha="' + esc(p.envs.staging.sha) + '">Promote to production</button>' : '') : '') + '</span>';
-    }).join('') + (admin && !state.allPaused && state.projects.length ? '<button data-act="pause-all" class="danger">Pause all</button>' : '');
-
     var sel = $('fproject'), cur = sel.value;
     sel.innerHTML = '<option value="">All projects</option>' + state.projects.map(function (p) { return '<option value="' + esc(p.id) + '">' + esc(p.name) + '</option>' }).join('');
     sel.value = cur;
-    renderSite();
+    if (sel.value !== cur) closeSettings();
+    renderProjectBar();
     document.querySelectorAll('.cost').forEach(function (el) { el.style.display = client() ? 'none' : '' });
     var running = all.filter(function (s) { return s.status === 'running' });
     $('live').innerHTML = running.length ? '<span class="dot"></span>' + esc(running.map(function (s) { return '#' + s.workItemId + ' ' + (s.current || '') }).join(', ')) : 'Idle';
   }
 
-  // "Open site" link for the project chosen in the project filter.
-  function renderSite() {
-    var id = $('fproject').value, el = $('fsite');
-    var p = id && state ? state.projects.filter(function (x) { return x.id === id })[0] : null;
-    el.innerHTML = !p ? ''
-      : p.siteUrl ? '<a href="' + esc(p.siteUrl) + '" target="_blank" rel="noopener">Open ' + esc(p.name) + ' site \u2197</a>'
-      : '<span class="muted">' + esc(p.name) + ' has no site hosted here</span>';
+  // Beside the project select: the chosen project's links (site, environments, repo,
+  // tracker), its state, and its actions (pause, promote, settings).
+  function projectOf(id) { return state && id ? state.projects.filter(function (x) { return x.id === id })[0] : null }
+  function renderProjectBar() {
+    var p = projectOf($('fproject').value), admin = state.me.role === 'owner' || state.me.role === 'admin';
+    var links = [], acts = [];
+    var a = function (href, text, title) { links.push('<a href="' + esc(href) + '" target="_blank" rel="noopener" title="' + esc(title || href) + '">' + esc(text) + ' \u2197</a>') };
+    if (p) {
+      if (p.siteUrl) a(p.siteUrl, 'Site');
+      (p.links || []).forEach(function (l) { a(l.url, l.name) });
+      if (p.repoUrl) a(p.repoUrl, 'Repo');
+      if (trackerUrl(p)) a(trackerUrl(p), 'Azure DevOps');
+      if (!links.length) links.push('<span class="muted">No links yet' + (p.canEditTriggers ? '. Add environments with \u2699' : '') + '</span>');
+      if (p.demo) acts.push('<span class="badge s-demo">demo</span>');
+      if (p.hostedHere && p.visibility === 'private') acts.push('<span class="badge s-held" title="Only people signed in to this dashboard with access to the project can open the site">private site</span>');
+      if (p.hostedHere && p.visibility === 'unpublished') acts.push('<span class="badge s-failed" title="Nobody can open the site (404)">site unpublished</span>');
+      if (p.status !== 'active') acts.push('<span class="badge s-' + (p.status === 'failed' ? 'failed' : 'running') + '">' + esc(p.status) + '</span>');
+      if (p.envs && p.envs.staging) {
+        var same = p.envs.production && p.envs.production.sha.indexOf(p.envs.staging.sha.slice(0, 7)) === 0;
+        acts.push('<span class="muted" title="staging ' + esc(p.envs.staging.sha) + (p.envs.production ? ', production ' + esc(p.envs.production.sha) : '') + '">' +
+          (same ? 'staging = production' : 'staging ' + esc(p.envs.staging.sha.slice(0, 8)) + (p.envs.production ? ', production ' + esc(p.envs.production.sha.slice(0, 8)) : ', nothing in production yet')) + '</span>');
+        if (p.canEditTriggers && !same) acts.push('<button data-act="promote" data-p="' + esc(p.id) + '" data-sha="' + esc(p.envs.staging.sha) + '">Promote to production</button>');
+      }
+      acts.push(p.paused ? '<span class="badge s-held">paused</span><button data-act="resume" data-p="' + esc(p.id) + '">Resume</button>'
+                         : '<button data-act="pause" data-p="' + esc(p.id) + '">Pause</button>');
+      if (p.canEditTriggers && p.status === 'active') acts.push('<button class="gear" data-act="settings" data-p="' + esc(p.id) + '" title="Project settings" aria-label="Settings for ' + esc(p.name) + '">\u2699</button>');
+    } else if (admin && !state.allPaused && state.projects.length) {
+      acts.push('<button data-act="pause-all" class="danger">Pause all</button>');
+    }
+    if (admin) acts.push('<a href="/api/report.csv" title="Every story with its times, cost, tokens, rework and size">Report (CSV)</a>');
+    $('plinks').innerHTML = links.join('');
+    $('pactions').innerHTML = acts.join('');
   }
 
   function renderRows() {
     var list = state.stories.filter(matches);
-    if (!list.length) { lastRows = null; $('rows').innerHTML = '<tr><td colspan="10" class="empty">' + (state.stories.length ? 'No stories match.' : 'No stories yet.') + '</td></tr>'; return; }
+    if (!list.length) { lastRows = null; $('rows').innerHTML = '<tr><td colspan="12" class="empty">' + (state.stories.length ? 'No stories match.' : 'No stories yet.') + '</td></tr>'; return; }
     var html = list.map(function (s) {
       var k = key(s), isOpen = !!open[k];
       var row = '<tr class="row' + (isOpen ? ' open' : '') + '" data-k="' + esc(k) + '">' +
         '<td>' + (s.workItemId ? '<a href="' + esc(adoLink(s)) + '" target="_blank" rel="noopener" onclick="event.stopPropagation()">#' + s.workItemId + '</a>' : '-') + (s.kind === 'setup' ? ' <span class="muted">setup</span>' : '') + '</td>' +
         '<td class="title">' + (s.title ? esc(s.title) : '<span class="muted">Story #' + s.workItemId + '</span>') + (s.error && !isOpen ? '<div class="err" style="font-size:12px">' + esc(s.error.split('\n')[0].slice(0, 140)) + '</div>' : '') + '</td>' +
         '<td>' + esc(s.project) + '</td>' +
+        '<td class="hide-sm">' + esc(s.createdBy || '') + '</td>' +
+        '<td>' + (s.assignedTo ? esc(s.assignedTo) : '<span class="muted">-</span>') + '</td>' +
         '<td>' + badge(s.status) + (s.waiting && s.status !== 'queued' && s.status !== 'held' ? ' <span class="muted">+' + s.waiting + ' queued</span>' : '') + '</td>' +
         '<td>' + agentCell(s) + '</td>' +
         '<td>' + deployCell(s) + '</td>' +
@@ -271,7 +315,7 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
         '<td class="hide-sm">' + esc(when(s.startedAt)) + '</td>' +
         '<td title="' + esc(when(s.updatedAt)) + '" data-ago="' + s.updatedAt + '"></td>' +
         '<td class="num cost"' + (client() ? ' style="display:none"' : '') + '>' + money(s.costUsd) + '</td></tr>';
-      return row + (isOpen ? '<tr><td colspan="10" class="detail">' + detailHtml(s, details[k]) + '</td></tr>' : '');
+      return row + (isOpen ? '<tr><td colspan="12" class="detail">' + detailHtml(s, details[k]) + '</td></tr>' : '');
     }).join('');
     // Nothing changed: leave the table alone, so open sections, scroll and selection stay.
     if (html === lastRows) { updateAgo(); return; }
@@ -296,6 +340,8 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
     var k = key(s), facts = [];
     var f = function (label, v) { if (v) facts.push('<div><div class="k">' + esc(label) + '</div>' + v + '</div>') };
     f('Created', esc(when(s.createdAt)));
+    f('Created by', esc(s.createdBy || ''));
+    f('Assigned to', esc(s.assignedTo || ''));
     f('Agents started', esc(when(s.startedAt)));
     f('Last update', esc(when(s.updatedAt)));
     if (!client()) f('Total cost', money(s.costUsd));
@@ -310,6 +356,29 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
 
     var html = '<div class="panel"><div class="facts">' + facts.join('') + '</div>';
     if (s.error) html += '<div><h3>' + (s.status === 'needs-info' ? 'Waiting for information' : s.status === 'waiting' ? 'Waiting for other stories' : 'Error') + '</h3><div class="errbox">' + esc(s.error) + '</div></div>';
+
+    var m = s.metrics;
+    if (m) {
+      var mf = [];
+      var g = function (label, v) { if (v) mf.push('<div><div class="k">' + esc(label) + '</div>' + esc(v) + '</div>') };
+      g('Lead time (created to shipped)', span(m.leadTimeMs));
+      g('Waited in the queue', span(m.queueWaitMs));
+      g('Waited on people', m.humanWaitMs ? span(m.humanWaitMs) : '');
+      g('Architect', span(m.stageMs.architect)); g('Build', span(m.stageMs.build)); g('QA and fixes', span(m.stageMs.qa));
+      g('Merge / PR', span(m.stageMs.ship)); g('Deploy', span(m.stageMs.deploy));
+      g('Tokens in / out', m.tokens.input || m.tokens.output ? num(m.tokens.input) + ' / ' + num(m.tokens.output) : '');
+      g('Cache read / write', m.tokens.cacheRead || m.tokens.cacheWrite ? num(m.tokens.cacheRead) + ' / ' + num(m.tokens.cacheWrite) : '');
+      g('Models', Object.keys(m.models).map(function (k) { return k + ' ' + money(m.models[k].costUsd) }).join(', '));
+      g('Runs / retries', m.runs ? m.runs + ' / ' + m.retries : '');
+      g('Failed checks', m.qaFailures ? String(m.qaFailures) : '');
+      g('Questions asked', m.needsInfo ? m.questions + ' (' + m.needsInfo + 'x)' : '');
+      g('Code', m.code ? m.code.files + ' files, +' + num(m.code.added) + ' -' + num(m.code.removed) + ', ' + m.code.testFiles + ' test files' : '');
+      if (mf.length || m.blocks.length) {
+        html += '<details data-d="' + esc(k + '|metrics') + '"><summary>Metrics</summary><div class="facts" style="margin-top:8px">' + mf.join('') + '</div>' +
+          (m.blocks.length ? '<div style="margin-top:8px"><div class="k muted">Stopped ' + m.blocks.length + 'x</div>' + m.blocks.map(function (b) { return '<div class="muted">' + esc(when(b.at)) + ': ' + esc(b.reason) + '</div>' }).join('') + '</div>' : '') +
+          '</details>';
+      }
+    }
 
     if (s.steps.length) {
       html += '<div><h3>Agents and steps</h3><div style="overflow-x:auto" data-scroll="' + esc(k + '|steps') + '"><table><thead><tr><th>Step</th><th>Status</th><th>Started</th><th>Finished</th><th class="num">Duration</th>' +
@@ -372,25 +441,57 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
     });
   }
 
-  // ---- triggers form (outside the auto-refreshed project bar, so typing isn't lost) ----
-  var trigFor = null;
+  // ---- project settings (\u2699; outside the auto-refreshed bar, so typing isn't lost) ----
+  var setFor = null, setData = null;
   var ARCH = [['on-active', 'When the story is Active (default)'], ['on-save', 'When a new story is saved'], ['on-assignment', 'When the story is assigned']];
-  var BUILD = [['after-architect', 'Right after the architect (default)'], ['on-active', 'When the story is set Active (New \u2192 Active)']];
+  var BUILD = [['after-architect', 'No gate: right after the architect (default)'], ['on-active', 'When the story is set Active (New \u2192 Active)']];
+  var VIS = [['public', 'Public: anyone can open it'], ['private', 'Private: only people signed in to this dashboard with access to the project'], ['unpublished', 'Unpublished: nobody can open it (404); the app keeps running']];
+  var PR = [['pr', 'On: open a pull request, a person merges it (default)'], ['auto', 'Off: merge and deploy by itself']];
   var opts = function (list, cur) { return list.map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === cur ? ' selected' : '') + '>' + esc(o[1]) + '</option>' }).join('') };
-  function showTriggers(id) {
-    var p = state && state.projects.filter(function (x) { return x.id === id })[0];
-    trigFor = p ? id : null;
-    if (!p) { $('trigform').innerHTML = ''; return; }
-    var t = p.triggers;
-    $('trigform').innerHTML = '<div class="trig"><h3>Triggers for ' + esc(p.name) + '</h3>' +
-      '<div class="muted">Only stories tagged <b>autobuild</b> are picked up. Now: ' + esc(p.triggersText) + '</div>' +
-      '<label>Start the architect<select id="t-arch">' + opts(ARCH, t.architect.on) + '</select></label>' +
+  function closeSettings() { setFor = null; setData = null; $('settings').innerHTML = '' }
+  function openSettings(id) {
+    if (setFor === id) { closeSettings(); return; }
+    setFor = id; setData = null;
+    $('settings').innerHTML = '<div class="trig"><span class="muted">Loading settings...</span></div>';
+    api('GET', '/api/project/' + encodeURIComponent(id) + '/settings').then(function (d) {
+      if (setFor !== id) return;
+      setData = d; setData.envs = (d.links || []).map(function (l) { return { name: l.name, url: l.url } });
+      drawSettings();
+    }, function (e) { closeSettings(); toast(e.message) });
+  }
+  function readEnvs() {
+    if (!setData) return;
+    document.querySelectorAll('#envs .env').forEach(function (row, i) {
+      setData.envs[i] = { name: row.querySelector('[data-f=name]').value, url: row.querySelector('[data-f=url]').value };
+    });
+  }
+  function envRows() {
+    return setData.envs.length ? setData.envs.map(function (e, i) {
+      return '<div class="env"><input data-f="name" placeholder="Dev, QA, Staging, Prod..." value="' + esc(e.name) + '" aria-label="Environment name">' +
+        '<input data-f="url" type="url" placeholder="https://..." value="' + esc(e.url) + '" aria-label="Environment URL">' +
+        '<button data-act="env-del" data-i="' + i + '" aria-label="Remove ' + esc(e.name || 'environment') + '">Remove</button></div>';
+    }).join('') : '<div class="muted">None.</div>';
+  }
+  function drawSettings() {
+    var p = projectOf(setFor), d = setData;
+    if (!p || !d) { closeSettings(); return; }
+    var t = d.triggers;
+    $('settings').innerHTML = '<div class="trig"><h3>\u2699 ' + esc(p.name) + ' settings</h3>' +
+      '<h4>Gates</h4><div class="muted">When the agents move a story forward. Only stories tagged <b>autobuild</b> are picked up.</div>' +
+      '<label>Architect gate: when the architect starts<select id="t-arch">' + opts(ARCH, t.architect.on) + '</select></label>' +
       '<label id="t-who-l">Assigned to (empty = anyone)<input id="t-who" type="text" placeholder="e.g. Jane Doe or jane@example.com" value="' + esc(t.architect.assignee || '') + '"></label>' +
-      '<label>Start the dev &amp; QA agents<select id="t-build">' + opts(BUILD, t.build.on) + '</select></label>' +
-      '<div class="row"><button data-act="trig-save" data-p="' + esc(p.id) + '">Save triggers</button><button data-act="trig-close">Cancel</button></div></div>';
+      '<label>Developer gate: when the developer and QA agents start<select id="t-build">' + opts(BUILD, t.build.on) + '</select></label>' +
+      '<label>PR gate: before a finished story goes into the main branch<select id="t-pr"' + (d.mergeMode ? '' : ' disabled') + '>' + opts(PR, d.mergeMode || 'pr') + '</select></label>' +
+      '<div class="muted">' + (d.mergeError ? 'The PR gate can\'t be read: ' + esc(d.mergeError) : 'The PR gate is saved in the repo (.agents/project.yaml), so it applies from the next story.') + '</div>' +
+      '<h4>Site</h4>' + (d.hostedHere
+        ? '<label>Who can see the site<select id="t-vis"' + (d.canSetVisibility ? '' : ' disabled') + '>' + opts(VIS, d.visibility || 'public') + '</select></label>' +
+          '<div class="muted">' + (d.canSetVisibility ? 'Applies right away to the site on this machine' + (p.siteUrl ? ' (' + esc(p.siteUrl) + ')' : '') + '.' : 'Only the owner or an admin can change this.') + '</div>'
+        : '<div class="muted">This project\'s site isn\'t hosted on this machine, so who can see it is set where it is hosted.</div>') +
+      '<h4>Environments</h4><div class="muted">Links shown beside the project, e.g. Dev, QA, Staging, Prod.</div>' +
+      '<div id="envs">' + envRows() + '</div><div class="row"><button data-act="env-add">+ Add environment</button></div>' +
+      '<div class="row"><button class="primary" data-act="set-save" data-p="' + esc(p.id) + '">Save settings</button><button data-act="set-close">Cancel</button></div></div>';
     var sync = function () { $('t-who-l').style.display = $('t-arch').value === 'on-assignment' ? '' : 'none' };
     $('t-arch').addEventListener('change', sync); sync();
-    $('t-arch').focus();
   }
 
   document.addEventListener('click', function (ev) {
@@ -409,15 +510,31 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
       } else if (act === 'promote') {
         if (!window.confirm('Put staging (' + b.getAttribute('data-sha').slice(0, 8) + ') into production?')) return;
         p = api('POST', '/api/project/' + encodeURIComponent(b.getAttribute('data-p')) + '/promote', { sha: b.getAttribute('data-sha') });
-      } else if (act === 'triggers') {
-        showTriggers(trigFor === b.getAttribute('data-p') ? null : b.getAttribute('data-p')); return;
-      } else if (act === 'trig-close') {
-        showTriggers(null); return;
-      } else if (act === 'trig-save') {
-        var arch = $('t-arch').value;
-        p = api('POST', '/api/project/' + encodeURIComponent(b.getAttribute('data-p')) + '/triggers',
-          { architect: arch, assignee: arch === 'on-assignment' ? $('t-who').value.trim() : '', build: $('t-build').value })
-          .then(function (r) { showTriggers(null); return r });
+      } else if (act === 'settings') {
+        openSettings(b.getAttribute('data-p')); return;
+      } else if (act === 'set-close') {
+        closeSettings(); return;
+      } else if (act === 'env-add') {
+        readEnvs(); setData.envs.push({ name: '', url: '' }); $('envs').innerHTML = envRows();
+        var ins = document.querySelectorAll('#envs [data-f=name]'); if (ins.length) ins[ins.length - 1].focus();
+        return;
+      } else if (act === 'env-del') {
+        readEnvs(); setData.envs.splice(Number(b.getAttribute('data-i')), 1); $('envs').innerHTML = envRows(); return;
+      } else if (act === 'set-save') {
+        readEnvs();
+        var arch = $('t-arch').value, pr = $('t-pr').value;
+        var body = {
+          architect: arch, assignee: arch === 'on-assignment' ? $('t-who').value.trim() : '', build: $('t-build').value,
+          links: setData.envs.filter(function (e) { return e.name.trim() || e.url.trim() }).map(function (e) { return { name: e.name.trim(), url: e.url.trim() } })
+        };
+        if (setData.mergeMode && pr !== setData.mergeMode) body.mergeMode = pr;
+        var vis = $('t-vis');
+        if (vis && !vis.disabled && vis.value !== (setData.visibility || 'public')) {
+          if (vis.value === 'unpublished' && !window.confirm('Unpublish the site? Nobody, signed in or not, will be able to open it until you publish it again.')) return;
+          body.visibility = vis.value;
+        }
+        p = api('POST', '/api/project/' + encodeURIComponent(b.getAttribute('data-p')) + '/settings', body)
+          .then(function (r) { closeSettings(); return r });
       } else if (act === 'undrain') {
         p = api('POST', '/api/drain', { draining: false });
       } else if (act === 'pause-all' || act === 'resume-all') {
@@ -435,7 +552,7 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
     }
   });
   ['q', 'fproject', 'fstatus'].forEach(function (id) { $(id).addEventListener('input', function () { if (state) renderRows() }) });
-  $('fproject').addEventListener('input', function () { if (state) renderSite() });
+  $('fproject').addEventListener('input', function () { if (!state) return; if (setFor && setFor !== $('fproject').value) closeSettings(); renderProjectBar() });
   refresh();
   // Don't refresh while someone is typing or has text selected in the table.
   var selecting = function () {

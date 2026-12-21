@@ -11,7 +11,8 @@ import { execute } from '../src/orchestrator/executor.js'
 import { skipReason } from '../src/orchestrator/loopGuard.js'
 import { openDb } from '../src/queue/db.js'
 import { Registry } from '../src/router/registry.js'
-import { ComposeError, normalizeCompose, traefikRoute, validateSlug } from '../host-runner/src/validate.ts'
+import { ComposeError, normalizeCompose, traefikRoute, validateSlug, visibilityOf } from '../host-runner/src/validate.ts'
+import { parse as parseYaml } from 'yaml'
 import { fakeAdo, silentLog, story } from './helpers.js'
 
 const TEMPLATES = new URL('../templates', import.meta.url).pathname
@@ -68,6 +69,19 @@ describe('host-runner compose validation', () => {
     expect(() => validateSlug('agents')).toThrow(/reserved/)
     expect(traefikRoute('anchor-erp', 'tonkasourceagents.com')).toContain('Host(`anchor-erp.tonkasourceagents.com`)')
     expect(traefikRoute('anchor-erp', 'tonkasourceagents.com')).toContain('http://anchor-erp-web-1:80')
+  })
+
+  it('routes a private site through the engine (forwardAuth); public routes are unchanged', () => {
+    const pub = traefikRoute('anchor-erp', 'tonkasourceagents.com', 'public')
+    expect(pub).toBe(traefikRoute('anchor-erp', 'tonkasourceagents.com'))
+    expect(pub).not.toContain('middlewares')
+    const priv = traefikRoute('anchor-erp', 'tonkasourceagents.com', 'private', 'http://agents:3000/_site/auth')
+    expect(priv).toContain('      middlewares: [anchor-erp-gate]')
+    expect(priv).toContain('        address: "http://agents:3000/_site/auth"')
+    expect(parseYaml(priv).http.middlewares['anchor-erp-gate'].forwardAuth.trustForwardHeader).toBe(true)
+    expect(parseYaml(priv).http.services['anchor-erp'].loadBalancer.servers[0].url).toBe('http://anchor-erp-web-1:80')
+    expect(visibilityOf(undefined)).toBe('public')
+    expect(() => visibilityOf('hidden')).toThrow(ComposeError)
   })
 })
 

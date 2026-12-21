@@ -32,6 +32,8 @@ export interface Story {
   stateKind: StateKind
   tags: string[]
   assignee: Identity
+  // Who created it in the tracker (absent where the tracker doesn't say).
+  createdBy?: Identity
   createdAt?: string // ISO
   parentIds: number[]
   childIds: number[]
