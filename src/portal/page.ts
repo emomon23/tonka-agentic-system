@@ -111,6 +111,7 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
   <span class="sp"></span>
   <a id="agentslink" href="/agents" hidden style="margin-right:.75rem">Agents</a>
   <a id="teamlink" href="/team" hidden style="margin-right:.75rem">Team</a>
+  <a id="accesslink" href="/access" hidden style="margin-right:.75rem">Access</a>
   <span class="me" id="me"></span>
   <form method="post" action="/logout" style="margin:0"><button type="submit">Sign out</button></form>
 </header>
@@ -230,7 +231,7 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
   }
 
   function renderTop() {
-    $('me').textContent = state.me.email + ' (' + state.me.role + ')';
+    $('me').textContent = state.me.email + ' (' + (state.me.accessLabel || state.me.role) + ')';
     var all = state.stories, cost = 0, todayCost = 0, start = new Date(); start.setHours(0, 0, 0, 0);
     all.forEach(function (s) {
       cost += s.costUsd || 0;
@@ -255,6 +256,7 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
       : '');
     $('teamlink').hidden = !(state.team && admin);
     $('agentslink').hidden = !state.agents;
+    $('accesslink').hidden = state.me.role !== 'owner';
     var sel = $('fproject'), cur = sel.value;
     sel.innerHTML = '<option value="">All projects</option>' + state.projects.map(function (p) { return '<option value="' + esc(p.id) + '">' + esc(p.name) + '</option>' }).join('');
     sel.value = cur;
@@ -288,8 +290,10 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
           (same ? 'staging = production' : 'staging ' + esc(p.envs.staging.sha.slice(0, 8)) + (p.envs.production ? ', production ' + esc(p.envs.production.sha.slice(0, 8)) : ', nothing in production yet')) + '</span>');
         if (p.canEditTriggers && !same) acts.push('<button data-act="promote" data-p="' + esc(p.id) + '" data-sha="' + esc(p.envs.staging.sha) + '">Promote to production</button>');
       }
-      acts.push(p.paused ? '<span class="badge s-held">paused</span><button data-act="resume" data-p="' + esc(p.id) + '">Resume</button>'
+      if (p.access === 'read') acts.push(p.paused ? '<span class="badge s-held">paused</span>' : '');
+      else acts.push(p.paused ? '<span class="badge s-held">paused</span><button data-act="resume" data-p="' + esc(p.id) + '">Resume</button>'
                          : '<button data-act="pause" data-p="' + esc(p.id) + '">Pause</button>');
+      if (p.access === 'read') acts.push('<span class="muted">read-only</span>');
       if (p.canEditTriggers && p.status === 'active') acts.push('<button class="gear" data-act="settings" data-p="' + esc(p.id) + '" title="Project settings" aria-label="Settings for ' + esc(p.name) + '">\u2699</button>');
     } else if (admin && !state.allPaused && state.projects.length) {
       acts.push('<button data-act="pause-all" class="danger">Pause all</button>');
@@ -404,7 +408,8 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
         '</tbody></table></div></details>';
     }
 
-    if (s.workItemId) {
+    var readOnly = state.projects.some(function (p) { return p.id === s.projectId && p.access === 'read' });
+    if (s.workItemId && !readOnly) {
       var canRerun = ['blocked', 'deploy-failed', 'needs-info', 'interrupted'].indexOf(s.status) >= 0;
       var canStop = ['running', 'queued', 'held', 'interrupted', 'waiting'].indexOf(s.status) >= 0;
       html += '<div class="actions"><h3>Actions</h3>';

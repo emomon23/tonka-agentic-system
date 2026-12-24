@@ -13,6 +13,7 @@ import type { AgentRunner, AgentRunResult } from '../agents/run.js'
 import { agentEnv } from '../agents/run.js'
 import type { HostRunner } from '../hosting/client.js'
 import type { Notifier } from '../notify.js'
+import { assignText, type AssignResult } from '../agents/assign.js'
 import { TAGS } from '../orchestrator/state.js'
 import { parseProjectConfig, PROJECT_CONFIG_PATH, type ProjectConfig } from '../project/config.js'
 import { dbIdent, readProjectSecrets, type ProjectDb } from '../provision/postgres.js'
@@ -27,7 +28,7 @@ import { brand } from '../brand.js'
 // (scaffold), or plugs an existing repo into the engine (onboard). Steps are recorded in
 // the registry row's `state`, so a crash or retry resumes after the last completed step.
 
-export type Step = 'clone' | 'detect' | 'scaffold' | 'provision' | 'build' | 'publish' | 'host' | 'finish'
+export type Step = 'clone' | 'detect' | 'scaffold' | 'provision' | 'build' | 'assign' | 'publish' | 'host' | 'finish'
 
 export interface BootstrapState {
   done: Step[]
@@ -38,6 +39,8 @@ export interface BootstrapState {
   prUrl?: string
   appUrl?: string
   agentSummary?: string
+  // tier -> agent, after best-match assignment.
+  agents?: Record<string, string>
   filesChanged?: string[]
   hostWarning?: string
   // For the portal.
@@ -70,6 +73,9 @@ export interface BootstrapDeps {
   toolchain?: ToolchainCheck
   // Records the first deploy (src/deploy), so a staged first version can be promoted.
   recordDeploy?: (d: { projectId: string; env: 'staging' | 'default'; sha: string; url: string; conclusion: string }) => void
+  // Federated agents (src/agents/assign.ts): gives each tier of the new project.yaml its
+  // best-match specialist, hiring one if needed. Absent = tiers keep the agents written.
+  assignAgents?: (dir: string, slug: string, name: string) => Promise<AssignResult>
   log: Logger
   cfg: {
     templatesDir: string
@@ -294,6 +300,7 @@ async function bootstrapProject(req: BootstrapRequest, deps: BootstrapDeps): Pro
           rec.agent = 'bootstrap'
           const out = await deps.runAgent({
           role: 'bootstrap',
+          project: slug,
           cwd: dir,
           prompt,
           allowedPaths: mode === 'scaffold' ? ['**'] : ONBOARD_PATHS,
@@ -306,6 +313,9 @@ async function bootstrapProject(req: BootstrapRequest, deps: BootstrapDeps): Pro
           transcriptFile: join(runDir, `bootstrap-round${round}-${Date.now()}.jsonl`),
           })
           rec.costUsd = out.costUsd
+          if (out.agent?.version) rec.agentVersion = out.agent.version
+          if (out.agent?.commit) rec.agentCommit = out.agent.commit
+          if (out.agent?.overridden) rec.agentOverridden = true
           if (out.status === 'blocked') {
             rec.status = 'blocked'
             rec.error = out.summary.slice(0, 2000)
@@ -333,6 +343,24 @@ async function bootstrapProject(req: BootstrapRequest, deps: BootstrapDeps): Pro
         feedback = failure
       }
       mark('build')
+    }
+
+    // ---- agents: best-match specialists for each tier (never blocks the setup) ---------
+    if (deps.assignAgents && !isDone('assign')) {
+      await step('assign agents', async (rec) => {
+        try {
+          const r = await deps.assignAgents!(dir, slug, req.project.name)
+          rec.costUsd = r.costUsd
+          state.costUsd += r.costUsd
+          if (r.changes.length) state.agents = Object.fromEntries(r.changes.map((c) => [c.tier, c.to]))
+          if (r.gaps.length) rec.error = assignText({ ...r, changes: [] }).slice(0, 2000)
+          log.info({ slug, agents: assignText(r) }, 'agents assigned')
+        } catch (e) {
+          rec.error = `agents not assigned (the tiers keep their generic agents): ${(e as Error).message}`.slice(0, 2000)
+          log.warn({ slug, err: (e as Error).message }, 'agent assignment failed')
+        }
+      })
+      mark('assign')
     }
 
     // ---- publish ------------------------------------------------------------------
@@ -481,7 +509,7 @@ These contracts must still hold, because the hosting depends on them:
 - deploy/compose.yml: a service named \`web\` that serves the site on port 80 and forwards /api/ to the backend; other services (e.g. \`server\`) are built from folders inside this project. No volumes, ports, privileged settings, labels or custom networks (the host adds networks and the database env file).
 - GET /api/health through the web service answers 200 once the app is up.
 - The database is Postgres, reached through the DATABASE_URL environment variable (TEST_DATABASE_URL for tests). Schema changes go in plain SQL migrations that run when the server starts.
-- .agents/project.yaml: keep name, slug, tracker (or ado), repo, trigger, hosting and merge; rewrite \`commands\` (install, build, test: run from the project root, non-interactive) and the \`tiers\` (\`paths\` globs that match the new folders; agents db/backend/frontend/qa). Rewrite .agents/skills/*.md for the new stack (5-10 concrete bullets each) and update CONVENTIONS.md and README.md.
+- .agents/project.yaml: keep name, slug, tracker (or ado), repo, trigger, hosting and merge; rewrite \`commands\` (install, build, test: run from the project root, non-interactive) and the \`tiers\` (\`paths\` globs that match the new folders; agents db/backend/frontend/qa: the role names; the engine then assigns each tier its specialist agent). Rewrite .agents/skills/*.md for the new stack (5-10 concrete bullets each) and update CONVENTIONS.md and README.md.
 It will be hosted at https://${host}. Installed here: Node 24, Python 3 (pip, venv), .NET 8 SDK, Java 17 with Maven, Go. Docker is not available to you, so you can't build the images; write the Dockerfiles carefully (official base images, multi-stage builds).
 
 Build what this story asks for. If it describes no pages or features, a "Hello from ${name}" page that calls /api/health is enough.
@@ -519,7 +547,7 @@ function onboardPrompt(name: string, story: string, feedback: string): string {
   return `You are plugging the existing project "${name}" into ${brand.product}. Read the code and its docs (README, CONVENTIONS.md, architecture notes, package files, CI workflows) and describe how the project already works. Change NO application code.
 
 Write:
-1. .agents/project.yaml with: name, slug, tracker.project, repo, defaultBranch, branchPattern (story/{id}-{slug}), trigger (tag autobuild, state Active), tiers (one per real layer of this repo: id, agent = db|backend|frontend|qa, paths = the globs that layer owns, skills, dependsOn), commands (install/build/test/e2e/migrate as this repo actually runs them), database (if any), hosting (as it is deployed today; kind cloudrun/other/local/none), merge ({mode: pr, approval: phone}), fixLoopMax 4, budgetUsd 20.
+1. .agents/project.yaml with: name, slug, tracker.project, repo, defaultBranch, branchPattern (story/{id}-{slug}), trigger (tag autobuild, state Active), tiers (one per real layer of this repo: id, agent = db|backend|frontend|qa (the role; the engine assigns each tier its specialist agent afterwards), paths = the globs that layer owns, skills, dependsOn), commands (install/build/test/e2e/migrate as this repo actually runs them), database (if any), hosting (as it is deployed today; kind cloudrun/other/local/none), merge ({mode: pr, approval: phone}), fixLoopMax 4, budgetUsd 20.
 2. .agents/skills/<name>.md: one short file per tier skill, capturing this repo's real conventions (5-10 bullets each, concrete paths and commands).
 
 ${story}

@@ -20,7 +20,7 @@ import { CREATE_REPO_TAG, NO_REPO_TAG } from '../router/index.js'
 import { isGdriveId, isGdriveProjectId, type DocRef, type GdriveTracker } from '../gdrive/tracker.js'
 import type { DemoTarget } from '../demo/purge.js'
 import { playbooksFor, type Playbook } from '../playbooks.js'
-import { noAccess, NO_PROJECT_ACCESS, normEmail, type ConnectorStore, type Creation, type Role, type User } from './store.js'
+import { ACCESS_LABEL, atLeast, noAccess, NO_PROJECT_ACCESS, normEmail, type Access, type ConnectorStore, type Creation, type Role, type User } from './store.js'
 import { brand } from '../brand.js'
 
 // The Claude connector's tools as plain functions: every call re-checks the caller
@@ -28,6 +28,7 @@ import { brand } from '../brand.js'
 // project only among the caller's granted projects, and is audited.
 
 export class ToolError extends Error {}
+import { nameFor, type HireRequest, type HireResult } from '../agents/hire.js'
 
 // create_project on Jira: the space to use (null = the engine creates it, Jira admin token),
 // its marker, and whether the token can register webhooks.
@@ -86,6 +87,12 @@ export interface ConnectorDeps {
   sleep?: (ms: number) => Promise<void> // retry waits (tests pass a no-op)
   // Azure DevOps projects in the recycle bin: their names cannot be reused yet.
   deletedProjects?: () => Promise<{ name: string }[]>
+  // Federated agents: list them, and hire one (src/agents/hire.ts; runs in the background
+  // and emails the owner). Absent without a federated repo.
+  agents?: {
+    list(): { name: string; role: string | null; frameworks: string[]; active: boolean; description: string; hiredFor: string | null }[]
+    hire(req: HireRequest): Promise<HireResult>
+  }
   demo?: {
     running(adoProjectId: string): number[]
     describe(t: DemoTarget): Promise<string[]>
@@ -132,6 +139,56 @@ export const DEMO_TAG = 'demo'
 
 export class ConnectorTools {
   constructor(private readonly d: ConnectorDeps) {}
+  private readonly hiring = new Set<string>()
+
+  // ---- federated agents ---------------------------------------------------------------
+  listAgents(email: string): string {
+    const u = this.user(email)
+    if (u.role === 'client') throw new ToolError('Agents are not shown to clients.')
+    if (!this.d.agents) return 'This server has no federated agents repo; its agents are the built-in ones.'
+    const rows = this.d.agents.list()
+    return [
+      `${rows.length} agents (${this.d.cfg.publicBaseUrl.replace(/\/$/, '')}/agents):`,
+      ...rows.map((a) => `- ${a.name}${a.active ? '' : ' (inactive)'}: ${a.role ?? 'no role'}${a.frameworks.length ? `, ${a.frameworks.join(', ')}` : ''}${a.hiredFor ? `, hired for ${a.hiredFor}` : ''}. ${a.description}`),
+    ].join('\n')
+  }
+
+  async hireAgent(email: string, a: { role: string; framework?: string; name?: string; purpose?: string; project?: string }): Promise<string> {
+    this.requireRole(email, ['owner', 'admin'])
+    if (!this.d.agents) throw new ToolError('Hiring needs the federated agents repo on this server (FEDERATED_AGENTS_REPO).')
+    const role = (a.role ?? '').trim().toLowerCase()
+    const framework = a.framework?.trim().toLowerCase() || undefined
+    if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(role) || (framework && !/^[a-z0-9][a-z0-9-]{0,40}$/.test(framework))) throw new ToolError('Role and framework are lowercase letters, digits and dashes, e.g. role "frontend", framework "angular".')
+    let name: string
+    try {
+      name = nameFor({ role, framework, name: a.name?.trim().toLowerCase() || undefined })
+    } catch {
+      throw new ToolError('Give a framework (the agent is named <framework>-<role>) or a name, plus a purpose for a new kind of work.')
+    }
+    if (!framework && !(a.purpose ?? '').trim()) throw new ToolError(`Say what ${name} is for (purpose), so the recruiter can write its role and skills.`)
+    const existing = this.d.agents.list().find((x) => x.name === name)
+    if (existing) return `${name} already exists${existing.active ? '' : ' but is inactive'}. Assign it from the Agents page, or edit it there: ${this.d.cfg.publicBaseUrl.replace(/\/$/, '')}/agents/${name}`
+    if (this.hiring.has(name)) return `${name} is being hired already; you'll get an email when it's done.`
+    let project: { slug: string; name: string } | undefined
+    if (a.project) {
+      const pick = await this.resolve(email, a.project)
+      if (pick.kind === 'question') return pick.text
+      const row = this.d.controls.project(pick.project.id)
+      if (row) project = { slug: row.slug, name: pick.project.name }
+    }
+    this.hiring.add(name)
+    this.d.store.audit(email, 'hire_agent', project?.name ?? null, `${name} started`)
+    void this.d.agents
+      .hire({ role, framework, name: a.name ? name : undefined, purpose: a.purpose?.slice(0, 1000), tags: framework ? [framework] : [], project: project?.slug, projectName: project?.name })
+      .then((h) => this.d.store.audit(email, 'hire_agent', project?.name ?? null, `${name} ${h.existing ? 'existed' : `hired ${h.commit?.slice(0, 8) ?? ''}`}`))
+      .catch((e: Error) => this.d.store.audit(email, 'hire_agent', project?.name ?? null, `${name} failed: ${e.message}`.slice(0, 500)))
+      .finally(() => this.hiring.delete(name))
+    return [
+      `Hiring ${name} (${role}${framework ? `, ${framework}` : ''}). The recruiter agent writes its role and 3 to 5 skills from the generic ${role} agent (or the generic implementer for a new kind of work), the engine checks them, and it is committed to the federated agents repo, active at once.`,
+      `This takes a few minutes and costs up to the hiring budget. The owner gets an email when it's done or if it fails.`,
+      `Then assign it to a project's tier from the Agents page (${this.d.cfg.publicBaseUrl.replace(/\/$/, '')}/agents), or let the architect use it when a story needs it.`,
+    ].join('\n')
+  }
 
   // ---- access ---------------------------------------------------------------------
   user(email: string): User {
@@ -148,7 +205,7 @@ export class ConnectorTools {
 
   private async visibleProjects(u: User): Promise<{ all: TrackerProject[]; mine: TrackerProject[] }> {
     const all = await this.d.ado.listProjects()
-    if (u.role === 'owner') return { all, mine: all }
+    if (this.d.store.seesAllProjects(u)) return { all, mine: all }
     const granted = new Set(this.d.store.grantedProjectIds(u.email))
     return { all, mine: all.filter((p) => granted.has(p.id)) }
   }
@@ -166,7 +223,25 @@ export class ConnectorTools {
     return pool.filter((p) => qs.length >= 3 && qs.includes(slugify(p.name)))
   }
 
-  async resolve(email: string, query: string | undefined, scope: 'mine' | 'any' = 'mine'): Promise<ProjectPick> {
+  async resolve(email: string, query: string | undefined, scope: 'mine' | 'any' = 'mine', need?: Access): Promise<ProjectPick> {
+    const pick = await this.resolveAny(email, query, scope)
+    if (need && pick.kind === 'ok') this.needAccess(this.user(email), pick.project, need)
+    return pick
+  }
+
+  // Refuses when the person's level on the project is below what the action needs.
+  private needAccess(u: User, project: TrackerProject, need: Access): void {
+    if (u.role === 'owner' || u.role === 'admin') return
+    const have = this.d.store.projectAccess(u.email, project.id)
+    if (!have || atLeast(have, need)) return // no grant: the scope rules already decided
+    throw new ToolError(
+      need === 'full'
+        ? `You have ${ACCESS_LABEL[have].toLowerCase()} on ${project.name}; deleting needs full access. Ask the owner.`
+        : `You have read-only access to ${project.name}, so you can look but not change anything. Ask the owner for read & write access.`,
+    )
+  }
+
+  private async resolveAny(email: string, query: string | undefined, scope: 'mine' | 'any'): Promise<ProjectPick> {
     const u = this.user(email)
     const { all, mine } = await this.visibleProjects(u)
     const pool = scope === 'any' ? all : mine
@@ -228,6 +303,8 @@ export class ConnectorTools {
     const u = this.user(email)
     if (u.role === 'client') throw new ToolError('Clients cannot create projects. Ask ' + brand.operator + ' to create one for you.')
     if (a.demo && u.role !== 'owner' && u.role !== 'admin') throw new ToolError('Only the ' + brand.operator + ' owner or an admin can create demo projects.')
+    if (u.access && u.role !== 'owner' && u.role !== 'admin' && !(u.allProjects && atLeast(u.access, 'write')))
+      throw new ToolError('Creating projects needs read & write access to the whole dashboard. Ask the owner.')
     // Triggers chosen up front are applied when the agents register the project.
     let triggers: ProjectTriggers | null = null
     if (a.architectTrigger || a.buildTrigger) {
@@ -493,11 +570,14 @@ export class ConnectorTools {
 
   async deleteProject(email: string, query: string, confirm?: string): Promise<string> {
     const u = this.user(email)
-    const pick = await this.resolve(email, query)
+    const pick = await this.resolve(email, query, 'mine', 'full')
     if (pick.kind === 'question') return pick.text
     const p = pick.project
     const creator = this.d.store.creatorOf(p.id)
-    if (u.role !== 'owner' && creator !== u.email) throw new ToolError('Only the project creator or the owner can delete a project.')
+    // Full access granted from the Access page also lets a person delete (granted levels only;
+    // older grants keep the creator rule).
+    const granted = this.d.store.projectAccess(u.email, p.id) === 'full' && (!!u.access || this.d.store.projectAccessRow(u.email, p.id) !== null)
+    if (u.role !== 'owner' && creator !== u.email && !granted) throw new ToolError('Only the project creator, the owner or someone with full access can delete a project.')
     const isJira = p.id.startsWith('jira:') && !!this.d.jira
     if (!confirm) {
       const token = this.d.store.createConfirmation(u.email, 'delete_project', p.id)
@@ -544,7 +624,7 @@ export class ConnectorTools {
   // the engine created, the ADO project and the engine's records. Two steps, like delete_project.
   async deleteDemoProject(email: string, query: string, confirm?: string): Promise<string> {
     const u = this.requireRole(email, ['owner', 'admin'])
-    const pick = await this.resolve(email, query, 'any')
+    const pick = await this.resolve(email, query, 'any', 'full')
     if (pick.kind === 'question') return pick.text
     const p = pick.project
     const meta = this.d.store.projectMeta(p.id)
@@ -640,7 +720,7 @@ export class ConnectorTools {
 
   async createStory(email: string, query: string, a: { title: string; description: string; acceptanceCriteria?: string }): Promise<string> {
     const u = this.user(email)
-    const pick = await this.resolve(email, query)
+    const pick = await this.resolve(email, query, 'mine', 'write')
     if (pick.kind === 'question') return pick.text
     if (!a.title.trim()) throw new ToolError('A story needs a title.')
     const desc = `<p>${escapeHtml(a.description).replace(/\n/g, '<br/>')}</p><p><i>Requested by ${escapeHtml(u.email)} via Claude.</i></p>`
@@ -664,7 +744,7 @@ export class ConnectorTools {
   async createRepoStory(email: string, query: string): Promise<string> {
     const u = this.user(email)
     if (u.role === 'client') throw new ToolError('Clients cannot create repos. Ask ' + brand.operator + ' to do it for you.')
-    const pick = await this.resolve(email, query)
+    const pick = await this.resolve(email, query, 'mine', 'write')
     if (pick.kind === 'question') return pick.text
     const desc =
       '<p>Create the private GitHub repo for this project and push its history to it. ' +
@@ -710,7 +790,7 @@ export class ConnectorTools {
   // For a story doc written by hand in a Google Drive project folder: start the agents on it.
   async startStory(email: string, query: string, docId: string): Promise<string> {
     const u = this.user(email)
-    const pick = await this.resolve(email, query)
+    const pick = await this.resolve(email, query, 'mine', 'write')
     if (pick.kind === 'question') return pick.text
     if (!this.d.gdrive || !pick.project.id.startsWith('gdrive:')) throw new ToolError(`${pick.project.name} is not a Google Drive project; its stories start from Azure DevOps.`)
     const id = docId.trim().replace(/^.*\/d\/([A-Za-z0-9_-]+).*$/, '$1') // accept a doc URL too
@@ -750,8 +830,16 @@ export class ConnectorTools {
   private async managedProject(email: string, query: string, what = 'change who has access to it'): Promise<{ caller: User; pick: ProjectPick }> {
     const caller = this.user(email)
     const isAdmin = caller.role === 'owner' || caller.role === 'admin'
-    const pick = await this.resolve(email, query, isAdmin ? 'any' : 'mine')
-    if (pick.kind === 'ok' && !isAdmin && this.d.store.projectRole(caller.email, pick.project.id) !== 'owner') {
+    const pick = await this.resolve(email, query, isAdmin ? 'any' : 'mine', 'write')
+    // Read & write or full access from the Access page covers project work, but never
+    // granting others (only the owner does that).
+    const grantedWrite =
+      what !== 'change who has access to it' &&
+      pick.kind === 'ok' &&
+      caller.role !== 'client' &&
+      (!!caller.access || this.d.store.projectAccessRow(caller.email, pick.project.id) !== null) &&
+      atLeast(this.d.store.projectAccess(caller.email, pick.project.id), 'write')
+    if (pick.kind === 'ok' && !isAdmin && !grantedWrite && this.d.store.projectRole(caller.email, pick.project.id) !== 'owner') {
       throw new ToolError(`Only the owner of ${pick.project.name} or a ${brand.operator} admin can ${what}.`)
     }
     return { caller, pick }
@@ -875,7 +963,7 @@ export class ConnectorTools {
   // ---- agent controls ----------------------------------------------------------------------
   async pauseProject(email: string, query: string, paused: boolean): Promise<string> {
     const u = this.user(email)
-    const pick = await this.resolve(email, query)
+    const pick = await this.resolve(email, query, 'mine', 'write')
     if (pick.kind === 'question') return pick.text
     this.d.controls.setPaused(pick.project.id, paused)
     this.d.store.audit(u.email, paused ? 'pause_project' : 'resume_project', pick.project.name, 'ok')
@@ -900,7 +988,7 @@ export class ConnectorTools {
     const ref = story.trim().replace(/^#/, '')
     const wi = /^\d+$/.test(ref) ? await this.d.ado.getStory(Number(ref)) : ((await this.d.ado.findStory?.(ref)) ?? null)
     if (!wi) return `Story ${story} was not found${project ? ` in ${project}` : ''}. Give its number (or its key, e.g. MEATA-1) and the project.`
-    const r = await this.storyIn(email, project ?? wi.project, wi.id)
+    const r = await this.storyIn(email, project ?? wi.project, wi.id, 'write')
     if ('text' in r) return r.text
     const tags = r.wi.tags
     const has = (t: string) => tags.some((x) => x.toLowerCase() === t)
@@ -929,8 +1017,8 @@ export class ConnectorTools {
       .join(' ')
   }
 
-  private async storyIn(email: string, query: string, id: number): Promise<{ text: string } | { project: TrackerProject; wi: Story }> {
-    const pick = await this.resolve(email, query)
+  private async storyIn(email: string, query: string, id: number, need?: Access): Promise<{ text: string } | { project: TrackerProject; wi: Story }> {
+    const pick = await this.resolve(email, query, 'mine', need)
     if (pick.kind === 'question') return { text: pick.text }
     const w = await this.d.ado.getStory(id)
     if (!w || w.project !== pick.project.name) return { text: `Story #${id} was not found in ${pick.project.name}.` }
@@ -939,7 +1027,7 @@ export class ConnectorTools {
 
   async stopStory(email: string, query: string, id: number): Promise<string> {
     const u = this.user(email)
-    const r = await this.storyIn(email, query, id)
+    const r = await this.storyIn(email, query, id, 'write')
     if ('text' in r) return r.text
     await changeTags(this.d.ado, id, [TAGS.stop])
     this.d.store.audit(u.email, 'stop_story', r.project.name, `#${id}`)
@@ -948,7 +1036,7 @@ export class ConnectorTools {
 
   async retryStory(email: string, query: string, id: number): Promise<string> {
     const u = this.user(email)
-    const r = await this.storyIn(email, query, id)
+    const r = await this.storyIn(email, query, id, 'write')
     if ('text' in r) return r.text
     const tags = r.wi.tags
     const clear = [TAGS.stop, TAGS.blocked, TAGS.needsInfo].filter((t) => tags.some((x) => x.toLowerCase() === t))
@@ -970,7 +1058,7 @@ export class ConnectorTools {
   // agent:stop / agent:blocked / agent:needs-info so the agents pick it up again.
   async updateAndRetry(email: string, query: string, id: number, text?: string): Promise<string> {
     const u = this.user(email)
-    const r = await this.storyIn(email, query, id)
+    const r = await this.storyIn(email, query, id, 'write')
     if ('text' in r) throw new ToolError(r.text)
     const tags = r.wi.tags
     if (tags.some((x) => x.toLowerCase() === TAGS.shipped)) throw new ToolError(`Story #${id} already shipped. Create a new story for more changes.`)
@@ -997,7 +1085,7 @@ export class ConnectorTools {
   async answerStory(email: string, query: string, id: number, text: string): Promise<string> {
     const u = this.user(email)
     if (!text.trim()) throw new ToolError('Say what to add to the story.')
-    const r = await this.storyIn(email, query, id)
+    const r = await this.storyIn(email, query, id, 'write')
     if ('text' in r) return r.text
     const tags = r.wi.tags
     if (tags.some((x) => x.toLowerCase() === TAGS.shipped)) return `Story #${id} already shipped. Create a new story for more changes.`

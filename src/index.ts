@@ -4,14 +4,16 @@ import { join } from 'node:path'
 import { createAdoClient } from './ado/client.js'
 import { checkAdoWebhooks, type HookClient } from './ado/hookcheck.js'
 import { runAgent } from './agents/run.js'
+import { createFederatedAgents, withFederatedAgents } from './agents/federated.js'
+import { assignAgents } from './agents/assign.js'
+import { listPacks } from './agents/packs.js'
+import { applyMigration, planMigration, type MigrationProject, type ProjectPlan } from './agents/migrate.js'
+import { hireAgent, type HireRequest } from './agents/hire.js'
 import { runBootstrap } from './bootstrap/index.js'
 import { createGit } from './bootstrap/git.js'
 import { createProjectRepoSettings } from './project/settings.js'
 import { SiteAccess, visibilityOfRow } from './hosting/siteAccess.js'
-import { createAdoReposHost } from './githost/adoRepos.js'
-import { combineHosts } from './githost/combine.js'
-import { createGithubHost } from './githost/github.js'
-import { createGitlabHost } from './githost/gitlab.js'
+import { codeHostFromConfig } from './githost/fromConfig.js'
 import { combineTrackers } from './tracker/combine.js'
 import { createGithubIssuesApi } from './tracker/github/api.js'
 import { createGithubIssuesTracker } from './tracker/github/index.js'
@@ -31,7 +33,7 @@ import { run, sh } from './util/exec.js'
 import { describeDemoPurge, purgeDemo, runningWork, type DemoPurgeDeps } from './demo/purge.js'
 import { loadPlaybooks } from './playbooks.js'
 import { setBrand } from './brand.js'
-import { agentDirs, isLive, loadConfig, stackDirs } from './config.js'
+import { agentDirs, federatedDir, isLive, loadConfig, stackDirs } from './config.js'
 import { loadStacks } from './toolchain/catalog.js'
 import { createToolchainCheck } from './toolchain/index.js'
 import { ENGINE_VERSION } from './version.js'
@@ -143,24 +145,17 @@ async function main() {
   }
 
   // Where code lives (CODE_HOST); every gh / host REST call goes through it.
-  const hosts = {
-    github: cfg.CODE_HOST === 'github' || cfg.GITHUB_TOKEN ? createGithubHost({ token: cfg.GITHUB_TOKEN, owner: cfg.GITHUB_OWNER ?? '' }) : undefined,
-    'ado-repos':
-      cfg.ADO_REPOS_PROJECT && cfg.ADO_ORG && cfg.ADO_PAT ? createAdoReposHost({ org: cfg.ADO_ORG, project: cfg.ADO_REPOS_PROJECT, pat: cfg.ADO_PAT }) : undefined,
-    gitlab: cfg.GITLAB_TOKEN && cfg.GITLAB_NAMESPACE ? createGitlabHost({ baseUrl: cfg.GITLAB_URL, token: cfg.GITLAB_TOKEN, namespace: cfg.GITLAB_NAMESPACE }) : undefined,
-  }
-  const primaryHost = hosts[cfg.CODE_HOST]
-  if (!primaryHost) throw new Error(`CODE_HOST=${cfg.CODE_HOST} is not configured`)
-  const codeHost = combineHosts(
-    primaryHost,
-    Object.values(hosts).filter((h): h is NonNullable<typeof h> => !!h && h !== primaryHost),
-  )
+  const codeHost = codeHostFromConfig(cfg)
   // "<owner>/<name>" for a repo URL the engine would have created on its code host.
   const ownRepoName = (url: string) => {
     const name = url.replace(/\.git$/i, '').replace(/\/+$/, '').split('/').pop()
     return name && url.replace(/\.git$/i, '').replace(/\/+$/, '').toLowerCase() === codeHost.urlFor(name).toLowerCase() ? `${codeHost.owner}/${name}` : null
   }
   const git = createGit(codeHost.gitAuth(), { name: cfg.GIT_AUTHOR_NAME, email: cfg.GIT_AUTHOR_EMAIL })
+  // Agent definitions from the federated repo, pulled right before each agent is created.
+  const federated = createFederatedAgents({ repoUrl: cfg.FEDERATED_AGENTS_REPO, dir: federatedDir(cfg), git, log })
+  const agentRunner = withFederatedAgents(runAgent, federated)
+  void federated.sync()
   // Every deploy carries the project's site visibility (public / private / unpublished).
   const host = createHostRunner(cfg.HOST_RUNNER_URL, cfg.HOST_RUNNER_TOKEN, fetch, (slug) => visibilityOfRow(registry.getBySlug(slug)))
   const stacks = loadStacks(stackDirs(cfg))
@@ -176,6 +171,39 @@ async function main() {
       : undefined
   log.info({ stacks: stacks.map((s) => s.id), toolchainCheck: cfg.TOOLCHAIN_CHECK }, 'stack catalog loaded')
   const notify = createNotifier({ user: cfg.SMTP_USER, pass: cfg.SMTP_PASS, to: cfg.NOTIFY_EMAIL_TO, log })
+  // Best-match specialists for a new project's tiers, hiring the ones that don't exist yet.
+  const agentsPage = (name: string) => `${cfg.PUBLIC_BASE_URL.replace(/\/$/, '')}/agents/${encodeURIComponent(name)}`
+  // Hiring, from a new project's setup (when AGENT_HIRING=on) or the Agents page; the owner
+  // is emailed either way.
+  const hireWithNotice = federated.dir
+    ? async (r: HireRequest) => {
+        const forWhat = r.projectName ? ` for ${r.projectName}` : ''
+        const kind = r.framework ? `${r.framework} ${r.role}` : `${r.name ?? r.role}`
+        try {
+          const h = await hireAgent(r, { fed: federated, runAgent: agentRunner, agentDirs: agentDirs(cfg), model: cfg.AGENT_MODEL, apiKey: cfg.ANTHROPIC_API_KEY, budgetUsd: cfg.HIRE_BUDGET_USD, scratchDir: join(cfg.PROJECTS_DIR, '.hire'), runsDir: cfg.RUNS_DIR, log })
+          if (!h.existing) {
+            await notify.notify(
+              `Hired ${h.name}${forWhat}`,
+              `${r.projectName ? `${r.projectName} needed ${r.framework ? `a ${r.role} specialist for ${r.framework}` : `an agent for ${r.purpose ?? r.role}`} and none existed, so ` : 'On request: '}${h.name} was hired (started from ${h.clonedFrom}) and is active now.\n` +
+                `Detected: ${r.tags.join(', ') || 'nothing'}. Cost $${h.costUsd.toFixed(2)}. Commit ${h.commit?.slice(0, 7) ?? '?'} in the federated agents repo.\n\nReview or change it: ${agentsPage(h.name)}`,
+            )
+          }
+          return h
+        } catch (e) {
+          await notify.notify(`Could not hire the ${kind} agent${forWhat}`, `${(e as Error).message}\n\n${r.projectName ? `The ${r.role} tier keeps the generic ${r.role} agent. ` : ''}${agentsPage(r.role)}`)
+          throw e
+        }
+      }
+    : undefined
+  const hire = cfg.AGENT_HIRING === 'on' ? hireWithNotice : undefined
+  // "Assign best agents" on the Agents page, for projects that already exist.
+  const assignPlanner = federated.dir
+    ? {
+        plan: (projects: MigrationProject[]) => planMigration({ projects, agentDirs: agentDirs(cfg), builtInDirs: [cfg.AGENTS_DIR], federatedDir: federated.dir! }),
+        apply: (plan: ProjectPlan, by: string) => applyMigration(plan, git as Parameters<typeof applyMigration>[1], { allowDifferent: true, by }),
+      }
+    : undefined
+  const assignBest = federated.dir ? (dir: string, slug: string, name: string) => assignAgents({ dir, slug, name, agentDirs: agentDirs(cfg), hire }) : undefined
   const provision = (slug: string) => {
     if (!cfg.PROVISION_DATABASE_URL) throw new Error('PROVISION_DATABASE_URL is not set')
     return provisionProjectDb({ provisionUrl: cfg.PROVISION_DATABASE_URL, dbHost: cfg.PROJECT_DB_HOST, secretsDir: cfg.SECRETS_DIR, slug })
@@ -230,6 +258,13 @@ async function main() {
     }
   }
   const tools = new ConnectorTools({
+    agents: hireWithNotice
+      ? {
+          list: () =>
+            listPacks(agentDirs(cfg)).map((p) => ({ name: p.manifest.name, role: p.manifest.role ?? null, frameworks: p.manifest.frameworks, active: p.manifest.status === 'ready', description: p.manifest.description, hiredFor: p.manifest.hiredFor ?? null })),
+          hire: hireWithNotice,
+        }
+      : undefined,
     promote: async (id, o) => {
       const row = registry.get(id)
       if (!row) return { ok: false, message: 'That project is not set up by the agents yet.' }
@@ -350,7 +385,7 @@ async function main() {
           ado,
           db,
           git,
-          runAgent,
+          runAgent: agentRunner,
           ensureDb: (slug) => provision(slug),
           openPullRequest: (dir, p) => codeHost.openPullRequest(dir, p),
           waitForDeploy: (repoUrl, sha) => codeHost.waitForCi(repoUrl, sha),
@@ -360,6 +395,7 @@ async function main() {
           recipients,
           toolchain,
           teamLock: team ? (name, fn) => team!.withLock(name, fn) : undefined,
+          hire,
           log,
           cfg: { agentDirs: agentDirs(cfg), runsDir: cfg.RUNS_DIR, agentModel: cfg.AGENT_MODEL, anthropicApiKey: cfg.ANTHROPIC_API_KEY, appsDomain: cfg.APPS_DOMAIN },
         },
@@ -372,7 +408,7 @@ async function main() {
           ado,
           registry,
           git,
-          runAgent,
+          runAgent: agentRunner,
           host,
           waitForHealthy: (url) => waitForHealthy(url),
           provisionDb: (slug) => provision(slug),
@@ -383,6 +419,7 @@ async function main() {
           requestedStack: (id) => store.projectMeta(id)?.stack ?? null,
           toolchain,
           recordDeploy: (d) => recordDeployment(db, d),
+          assignAgents: assignBest,
           log,
           cfg: {
             templatesDir: cfg.TEMPLATES_DIR,
@@ -501,7 +538,7 @@ async function main() {
             remove: (id: string) => teamStore!.removeWorker(id),
           }
         : undefined
-      registerPortal(a, { store, tools, data: new PortalData(db, registry, ado, cfg.APPS_DOMAIN), registry, worker, log, baseUrl: cfg.PUBLIC_BASE_URL, adoOrg: cfg.ADO_ORG ?? '', providers, team: teamView, environments: environmentsOf, password: ownerPassword, projectRepo: createProjectRepoSettings(git, registry), host, appsDomain: cfg.APPS_DOMAIN, siteAccess: new SiteAccess(db), agents: { dirs: agentDirs(cfg), builtInDir: cfg.AGENTS_DIR, model: cfg.AGENT_MODEL } })
+      registerPortal(a, { store, tools, data: new PortalData(db, registry, ado, cfg.APPS_DOMAIN), registry, worker, log, baseUrl: cfg.PUBLIC_BASE_URL, adoOrg: cfg.ADO_ORG ?? '', providers, team: teamView, environments: environmentsOf, password: ownerPassword, projectRepo: createProjectRepoSettings(git, registry), host, appsDomain: cfg.APPS_DOMAIN, siteAccess: new SiteAccess(db), agents: { dirs: agentDirs(cfg), builtInDir: cfg.AGENTS_DIR, model: cfg.AGENT_MODEL, federatedDir: federated.dir, federated: () => federated.status(), assign: assignPlanner, hire: hireWithNotice, fed: federated.dir ? federated : undefined } })
       if (teamStore) {
         registerTeamApi(a, {
           store: teamStore,

@@ -19,6 +19,9 @@ import { buildGateOpen, TAGS } from '../orchestrator/state.js'
 import { addUsage, held, metricsOf, parseNumstat, resumed, type StoryMetrics } from './metrics.js'
 import { effectiveTriggers } from '../project/triggers.js'
 import { parseProjectConfig, PROJECT_CONFIG_PATH, type ProjectConfig } from '../project/config.js'
+import type { HireRequest, HireResult } from '../agents/hire.js'
+import { parseNewTiers, withNewTiers } from '../agents/newTiers.js'
+import { findPack, genericRoleOf } from '../agents/packs.js'
 import type { ProjectDb } from '../provision/postgres.js'
 import { slugify, type ProjectRow } from '../router/registry.js'
 import { stepTracker, type StepLog } from '../steps.js'
@@ -125,6 +128,9 @@ export interface StoryDeps {
   // Team mode: the ship lane also holds this team-wide lock, so workers on different
   // machines merge into the same repo one at a time. Absent = local lock only.
   teamLock?: <T>(name: string, fn: () => Promise<T>) => Promise<T>
+  // Hiring (src/agents/hire.ts), for a new tier the architect asks for whose agent doesn't
+  // exist. Absent: that tier gets the closest generic agent.
+  hire?: (req: HireRequest) => Promise<HireResult>
   log: Logger
   cfg: { agentDirs: string[]; runsDir: string; agentModel: string; anthropicApiKey?: string; appsDomain?: string }
 }
@@ -274,6 +280,7 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
       rec.agent = role
       const out = await deps.runAgent({
       role,
+      project: req.project.slug,
       cwd: wt,
       prompt,
       allowedPaths: paths,
@@ -286,6 +293,9 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
       transcriptFile: join(runDir, `${label}-${Date.now()}.jsonl`),
       })
       rec.costUsd = out.costUsd
+      if (out.agent?.version) rec.agentVersion = out.agent.version
+      if (out.agent?.commit) rec.agentCommit = out.agent.commit
+      if (out.agent?.overridden) rec.agentOverridden = true
       rec.model = Object.keys(out.models ?? {}).join(', ') || deps.cfg.agentModel
       if (out.usage) rec.tokens = out.usage
       addUsage(metrics, out.usage, out.models)
@@ -345,15 +355,15 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
     }
     const story = describeStory(wi)
     const contractPath = `docs/contracts/story-${wi.id}.md`
-    const implementers = config.tiers.filter((t) => t.agent !== 'qa' && t.id !== 'qa')
-    const qaTier = config.tiers.find((t) => t.agent === 'qa' || t.id === 'qa')
+    let implementers = config.tiers.filter((t) => t.agent !== 'qa' && t.id !== 'qa')
+    let qaTier = config.tiers.find((t) => t.agent === 'qa' || t.id === 'qa')
 
     // ---- architect ----------------------------------------------------------------------
     if (!isDone('architect')) {
       const r = await agent(
         'architect',
         'architect',
-        `Plan this story for the project "${config.name}". Write the contract to ${contractPath}.\nImplementer tiers available: ${implementers.map((t) => `${t.id} (${t.paths.join(', ')})`).join('; ')}.\n\n${story}`,
+        `Plan this story for the project "${config.name}". Write the contract to ${contractPath}.\nImplementer tiers available: ${implementers.map((t) => `${t.id} (${t.paths.join(', ')})`).join('; ')}.${deps.git.commitFileToBase ? ' If the story needs work none of them owns, you may add a tier (newTiers in your report).' : ''}\n\n${story}`,
         [`docs/contracts/**`],
         [...new Set(config.tiers.flatMap((t) => t.skills))],
         env,
@@ -377,6 +387,67 @@ export async function runStory(req: StoryRequest, deps: StoryDeps): Promise<stri
         return `story #${wi.id} split into ${state.splitInto!.map((id) => `#${id}`).join(', ')}`
       }
       if (!existsSync(join(wt, contractPath))) throw new StoryBlocked(`the architect did not write ${contractPath}`)
+
+      // ---- new tiers: work no tier owns gets a tier of its own, and an agent for it --------
+      const proposed = deps.git.readAtRef && deps.git.commitFileToBase ? parseNewTiers(r.report.newTiers, config.tiers) : { tiers: [], rejected: [] }
+      if (proposed.rejected.length) state.assumptions = [...(state.assumptions ?? []), ...proposed.rejected.map((x) => `Not added: ${x}`)]
+      if (proposed.tiers.length) {
+        const cur = config
+        config = await step(`new tier${proposed.tiers.length > 1 ? 's' : ''} ${proposed.tiers.map((t) => t.id).join(', ')}`, async (rec) => {
+          rec.agent = 'recruiter'
+          const notes: string[] = []
+          // The closest generic agent, when the one asked for can't be had.
+          const fallback = (role: string) => {
+            const g = genericRoleOf(role) ?? role
+            return findPack(deps.cfg.agentDirs, g)?.manifest.status === 'ready' ? g : 'backend'
+          }
+          const added = []
+          for (const t of proposed.tiers) {
+            let agent = t.agent
+            const pack = findPack(deps.cfg.agentDirs, agent)
+            if (pack?.manifest.status === 'ready') notes.push(`${t.id}: ${agent}`)
+            else if (pack) {
+              agent = fallback(t.role)
+              notes.push(`${t.id}: ${t.agent} is inactive, so ${agent}`)
+            } else if (deps.hire) {
+              try {
+                const h = await deps.hire({ role: t.role, framework: t.framework, name: t.agent, purpose: t.purpose, tags: t.framework ? [t.framework] : [], project: req.project.slug, projectName: cur.name })
+                agent = h.name
+                rec.costUsd = (rec.costUsd ?? 0) + h.costUsd
+                state.costUsd += h.costUsd
+                notes.push(`${t.id}: ${h.existing ? agent : `hired ${agent}`}`)
+              } catch (e) {
+                const err = e as Error & { costUsd?: number }
+                if (err.costUsd) state.costUsd += err.costUsd
+                agent = fallback(t.role)
+                notes.push(`${t.id}: could not hire ${t.agent} (${err.message.slice(0, 300)}), so ${agent}`)
+              }
+            } else {
+              agent = fallback(t.role)
+              notes.push(`${t.id}: no ${t.agent} agent and hiring is off, so ${agent}`)
+            }
+            added.push({ ...t, agent })
+          }
+          await deps.git.fetch(repoDir)
+          const text = await deps.git.readAtRef!(repoDir, `origin/${base}`, PROJECT_CONFIG_PATH)
+          if (text === null) throw new StoryBlocked(`${PROJECT_CONFIG_PATH} is not on ${base}`)
+          const next = withNewTiers(text, added)
+          await deps.git.commitFileToBase!(
+            repoDir,
+            base,
+            PROJECT_CONFIG_PATH,
+            next,
+            `Agents: add tier${added.length > 1 ? 's' : ''} ${added.map((t) => `${t.id} (${t.agent})`).join(', ')} for story #${wi.id}`,
+            `${repoDir}.worktrees/settings`,
+          )
+          rec.error = notes.join('; ').slice(0, 2000)
+          state.assumptions = [...(state.assumptions ?? []), `New tier${added.length > 1 ? 's' : ''}: ${notes.join('; ')}`]
+          log.info({ story: wi.id, tiers: notes }, 'new tiers added')
+          return parseProjectConfig(next)
+        })
+        implementers = config.tiers.filter((t) => t.agent !== 'qa' && t.id !== 'qa')
+        qaTier = config.tiers.find((t) => t.agent === 'qa' || t.id === 'qa')
+      }
       const chosen = Array.isArray(r.report.tiers) ? (r.report.tiers as unknown[]).filter((x): x is string => typeof x === 'string') : []
       const valid = chosen.filter((c) => implementers.some((t) => t.id === c))
       state.tiers = orderTiers(implementers, valid.length ? valid : implementers.map((t) => t.id)).map((t) => t.id)

@@ -1,0 +1,7 @@
+# Agent pack: see agents/README.md
+name: recruiter
+description: "Writes a new specialist agent (role and skills) when a project needs one that doesn't exist yet."
+version: 1.0.0
+status: ready
+role: recruiter
+stacks: [any]

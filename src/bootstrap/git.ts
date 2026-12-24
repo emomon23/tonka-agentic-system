@@ -28,6 +28,11 @@ export interface Git {
   changedFiles(dir: string): Promise<string[]>
   // Story pipeline:
   fetch(dir: string): Promise<void>
+  // Fetches and fast-forwards the checked-out `branch` to origin/<branch>; returns HEAD.
+  // Refuses (throws) if the folder has local changes or commits that aren't on origin.
+  fastForward?(dir: string, branch: string): Promise<string>
+  // Discards local changes and commits: the clone matches origin/<branch> again.
+  resetToOrigin?(dir: string, branch: string): Promise<void>
   // Creates (or reuses) a worktree at `path` on `branch`, starting from origin/<base>.
   addWorktree(dir: string, path: string, branch: string, base: string): Promise<void>
   removeWorktree(dir: string, path: string): Promise<void>
@@ -165,6 +170,18 @@ export function createGit(auth: { args: string[]; secrets: string[] } = { args: 
     },
     async fetch(dir) {
       await git(dir, ['fetch', '--prune', 'origin'], true)
+    },
+    async fastForward(dir, branch) {
+      await git(dir, ['fetch', '--prune', 'origin', branch], true)
+      await git(dir, ['checkout', '-q', branch])
+      await git(dir, ['merge', '--ff-only', '-q', `origin/${branch}`])
+      return (await git(dir, ['rev-parse', 'HEAD'])).stdout.trim()
+    },
+    async resetToOrigin(dir, branch) {
+      await git(dir, ['fetch', '--prune', 'origin', branch], true).catch(() => undefined)
+      await git(dir, ['checkout', '-q', '-B', branch, `origin/${branch}`])
+      await git(dir, ['reset', '-q', '--hard', `origin/${branch}`])
+      await git(dir, ['clean', '-q', '-fd'])
     },
     async addWorktree(dir, path, branch, base) {
       if (existsSync(join(path, '.git'))) return

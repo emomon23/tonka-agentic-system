@@ -15,7 +15,20 @@ export interface User {
   email: string
   role: Role
   status: 'active' | 'removed'
+  // Granted from the dashboard's Access page. allProjects: every project, present and
+  // future, at `access`. A project grant can carry its own level. Null = granted before
+  // levels existed: the role's rules alone apply (as before).
+  access?: Access | null
+  allProjects?: boolean
 }
+
+// What a person may do on a project. read: see it. write: everything but deleting.
+// full: deleting too.
+export type Access = 'read' | 'write' | 'full'
+export const ACCESS_LEVELS: readonly Access[] = ['read', 'write', 'full']
+const RANK: Record<Access, number> = { read: 0, write: 1, full: 2 }
+export const atLeast = (have: Access | null | undefined, need: Access) => !!have && RANK[have] >= RANK[need]
+export const ACCESS_LABEL: Record<Access, string> = { read: 'Read-only', write: 'Read & write (no delete)', full: 'Full access' }
 
 // A function: the product name is set at startup, after this module loads.
 export const noAccess = () => `You don't have access to ${brand.product}.`
@@ -130,6 +143,11 @@ export class ConnectorStore {
     db.exec(SCHEMA)
     const cols = (db.prepare('PRAGMA table_info(project_access)').all() as { name: string }[]).map((c) => c.name)
     if (!cols.includes('role')) db.exec("ALTER TABLE project_access ADD COLUMN role TEXT NOT NULL DEFAULT 'member'")
+    if (!cols.includes('access')) db.exec('ALTER TABLE project_access ADD COLUMN access TEXT')
+    // Access levels (additive; existing rows keep NULL = as before).
+    const ucols = (db.prepare('PRAGMA table_info(users)').all() as { name: string }[]).map((c) => c.name)
+    if (!ucols.includes('access')) db.exec('ALTER TABLE users ADD COLUMN access TEXT')
+    if (!ucols.includes('all_projects')) db.exec('ALTER TABLE users ADD COLUMN all_projects INTEGER NOT NULL DEFAULT 0')
     // Schema 3: demo projects and the settings create_project chose (additive only).
     const mcols = (db.prepare('PRAGMA table_info(mcp_projects)').all() as { name: string }[]).map((c) => c.name)
     for (const [c, ddl] of [
@@ -144,7 +162,10 @@ export class ConnectorStore {
 
   // ---- users ----------------------------------------------------------------------
   getUser(email: string): User | undefined {
-    return this.db.prepare('SELECT email, role, status FROM users WHERE email = ?').get(normEmail(email)) as User | undefined
+    const r = this.db.prepare('SELECT email, role, status, access, all_projects FROM users WHERE email = ?').get(normEmail(email)) as
+      | { email: string; role: Role; status: User['status']; access: Access | null; all_projects: number }
+      | undefined
+    return r && { email: r.email, role: r.role, status: r.status, access: r.access, allProjects: r.all_projects === 1 }
   }
   activeUser(email: string): User | undefined {
     const u = this.getUser(email)
@@ -164,7 +185,7 @@ export class ConnectorStore {
   }
   removeUser(email: string): void {
     const e = normEmail(email)
-    this.db.prepare("UPDATE users SET status = 'removed' WHERE email = ?").run(e)
+    this.db.prepare("UPDATE users SET status = 'removed', access = NULL, all_projects = 0 WHERE email = ?").run(e)
     this.db.prepare('DELETE FROM project_access WHERE email = ?').run(e)
     // Tokens are kept on purpose: their next tool call returns NO_ACCESS (a clear message)
     // instead of a re-login prompt. Refresh and login both refuse removed users.
@@ -213,10 +234,68 @@ export class ConnectorStore {
       (r) => r.ado_project_id,
     )
   }
+  // ---- access levels ----------------------------------------------------------------
+  // The person's level on a project: null when they have no access to it. Grants made
+  // before levels existed count as full here; the role's own rules still apply on top.
+  projectAccess(email: string, adoProjectId: string): Access | null {
+    const u = this.activeUser(email)
+    if (!u) return null
+    if (u.role === 'owner') return 'full'
+    const row = this.db.prepare('SELECT access FROM project_access WHERE email = ? AND ado_project_id = ?').get(u.email, adoProjectId) as
+      | { access: Access | null }
+      | undefined
+    const own = row ? (row.access ?? (u.allProjects ? null : u.access) ?? 'full') : null
+    const all = u.allProjects ? (u.access ?? 'full') : null
+    return [own, all].filter((x): x is Access => !!x).sort((a, b) => RANK[b] - RANK[a])[0] ?? null
+  }
+  // The level stored on a project grant (null: none stored, or no grant).
+  projectAccessRow(email: string, adoProjectId: string): Access | null {
+    return (this.db.prepare('SELECT access FROM project_access WHERE email = ? AND ado_project_id = ?').get(normEmail(email), adoProjectId) as { access: Access | null } | undefined)?.access ?? null
+  }
+  seesAllProjects(u: User): boolean {
+    return u.role === 'owner' || !!u.allProjects
+  }
+  // Access to the whole dashboard (every project), or null to take it away.
+  setDashboardAccess(email: string, access: Access | null, by: string, now = Date.now()): void {
+    const e = normEmail(email)
+    if (!this.activeUser(e)) {
+      if (!access) return
+      this.upsertUser(e, 'member', by, now)
+    }
+    this.db.prepare('UPDATE users SET access = ?, all_projects = ? WHERE email = ?').run(access, access ? 1 : 0, e)
+  }
+  // One project at a level (adds the person if new).
+  grantAccess(email: string, adoProjectId: string, access: Access, by: string, now = Date.now()): void {
+    const e = normEmail(email)
+    if (!this.activeUser(e)) {
+      this.upsertUser(e, 'member', by, now)
+      this.db.prepare('UPDATE users SET access = ? WHERE email = ? AND access IS NULL').run(access, e)
+    }
+    this.grant(e, adoProjectId, by, now)
+    this.db.prepare('UPDATE project_access SET access = ? WHERE email = ? AND ado_project_id = ?').run(access, e, adoProjectId)
+  }
+  // Everyone with access, for the Access page.
+  accessList(): { email: string; role: Role; access: Access | null; allProjects: boolean; projects: { id: string; access: Access | null; projectRole: ProjectRole }[] }[] {
+    const users = this.db.prepare("SELECT email, role, access, all_projects FROM users WHERE status = 'active' ORDER BY CASE role WHEN 'owner' THEN 0 ELSE 1 END, email").all() as unknown as {
+      email: string
+      role: Role
+      access: Access | null
+      all_projects: number
+    }[]
+    const grants = this.db.prepare('SELECT email, ado_project_id, access, role FROM project_access').all() as unknown as { email: string; ado_project_id: string; access: Access | null; role: ProjectRole }[]
+    return users.map((u) => ({
+      email: u.email,
+      role: u.role,
+      access: u.access,
+      allProjects: u.all_projects === 1,
+      projects: grants.filter((g) => g.email === u.email).map((g) => ({ id: g.ado_project_id, access: g.access, projectRole: g.role })),
+    }))
+  }
+
   hasProject(email: string, adoProjectId: string): boolean {
     const u = this.activeUser(email)
     if (!u) return false
-    if (u.role === 'owner') return true
+    if (u.role === 'owner' || u.allProjects) return true
     return !!this.db.prepare('SELECT 1 FROM project_access WHERE email = ? AND ado_project_id = ?').get(normEmail(email), adoProjectId)
   }
   forgetProject(adoProjectId: string): void {

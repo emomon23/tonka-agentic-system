@@ -16,7 +16,7 @@ function pack(dir: string, name: string, yaml: string, role: string, skills: Rec
 describe('agent packs', () => {
   it('ships every built-in role as a ready pack', () => {
     const names = listPacks([BUILTIN]).map((p) => p.manifest.name).sort()
-    expect(names).toEqual(['architect', 'backend', 'bootstrap', 'db', 'devops', 'frontend', 'qa'])
+    expect(names).toEqual(['architect', 'backend', 'bootstrap', 'db', 'devops', 'frontend', 'qa', 'recruiter'])
     for (const p of listPacks([BUILTIN])) expect(p.manifest.status).toBe('ready')
     expect(rolePrompt([BUILTIN], 'architect').prompt).toContain('# Role: architect')
   })
@@ -31,7 +31,7 @@ describe('agent packs', () => {
     expect(rolePrompt(dirs, 'backend').prompt).toContain('backend')
     const wf = findPack(dirs, 'webforms')!
     expect(wf.manifest).toMatchObject({ status: 'draft', stacks: ['aspnet-webforms'], detect: ['*.aspx'] })
-    expect(listPacks(dirs)).toHaveLength(8)
+    expect(listPacks(dirs)).toHaveLength(9)
   })
 
   it('still reads the legacy roles/<name>.md layout, and rejects odd names', () => {
@@ -40,6 +40,13 @@ describe('agent packs', () => {
     expect(rolePrompt([BUILTIN, legacy], 'ops').prompt).toBe('old ops role')
     expect(rolePrompt([BUILTIN], '../etc/passwd').prompt).toBe('')
     expect(rolePrompt([BUILTIN], 'nope').prompt).toBe('')
+  })
+
+  it('a specialist that cannot be found falls back to the generic agent for its role', () => {
+    expect(rolePrompt([BUILTIN], 'react-frontend').prompt).toBe(rolePrompt([BUILTIN], 'frontend').prompt)
+    expect(rolePrompt([BUILTIN], 'react-frontend-with-redux').prompt).toContain('# Role: frontend')
+    expect(rolePrompt([BUILTIN], 'postgres-db').prompt).toBe(rolePrompt([BUILTIN], 'db').prompt)
+    expect(rolePrompt([BUILTIN], 'angular-thing').prompt).toBe('')
   })
 
   it('refuses a pack whose name does not match its folder', () => {

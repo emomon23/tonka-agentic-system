@@ -146,7 +146,7 @@ describe('connector tools and access', () => {
     t.tools.registerUser(OWNER, PAUL)
     await t.tools.createProject(JOE, { name: 'Anchor ERP', description: 'x' })
     await t.tools.grantProject(OWNER, PAUL, 'Anchor ERP')
-    await expect(t.tools.deleteProject(PAUL, 'Anchor ERP')).rejects.toThrow('creator or the owner')
+    await expect(t.tools.deleteProject(PAUL, 'Anchor ERP')).rejects.toThrow('creator, the owner or someone with full access')
     const first = await t.tools.deleteProject(JOE, 'Anchor ERP')
     const code = /confirm="([^"]+)"/.exec(first)![1]!
     expect(t.ado.writes.some((w) => w.startsWith('delete-project'))).toBe(false)
@@ -315,7 +315,7 @@ describe('client-owned projects', () => {
   it('keeps clients inside their own projects', async () => {
     await t.tools.createProject(OWNER, { name: 'ERP Anchor', description: 'x', owner: JESSY })
     await expect(t.tools.createProject(JESSY, { name: 'Another', description: 'x' })).rejects.toThrow('Clients cannot create projects')
-    await expect(t.tools.deleteProject(JESSY, 'ERP Anchor')).rejects.toThrow('creator or the owner')
+    await expect(t.tools.deleteProject(JESSY, 'ERP Anchor')).rejects.toThrow('creator, the owner or someone with full access')
     await expect(t.tools.listUsers(JESSY)).rejects.toThrow(/owner or admin/)
     expect(() => t.tools.registerUser(JESSY, TEAMMATE)).toThrow(/owner or admin/)
     await expect(t.tools.createStory(JESSY, 'YachtYo', { title: 'x', description: 'y' })).rejects.toThrow(NO_PROJECT_ACCESS)
@@ -544,5 +544,34 @@ describe('work_on_story ("work on / execute / start / continue developing story 
     expect(r).toContain('no webhooks: stories start when you say "work on story <number>"')
     expect(r).not.toContain('Webhook check')
     expect(t.ado.writes.filter((w) => /hook/i.test(w))).toEqual([])
+  })
+})
+
+describe('agents through the connector', () => {
+  it('lists agents and hires one in the background, only for the owner and admins', async () => {
+    const hires: Record<string, unknown>[] = []
+    let finish!: () => void
+    const t = setup(
+      {
+        agents: {
+          list: () => [{ name: 'node-backend', role: 'backend', frameworks: ['node'], active: true, description: 'Node backend.', hiredFor: null }],
+          hire: (r) => (hires.push(r as unknown as Record<string, unknown>), new Promise((res) => (finish = () => res({ name: r.name ?? 'x', existing: false, commit: 'abc12345ff', costUsd: 0.5 })))),
+        },
+      },
+      { project: () => ({ slug: 'yachtyo', status: 'active' }) },
+    )
+    expect(t.tools.listAgents(OWNER)).toContain('- node-backend: backend, node. Node backend.')
+    await expect(t.tools.hireAgent(OWNER, { role: 'jobs' })).rejects.toThrow(/framework.*or a name/)
+    await expect(t.tools.hireAgent(OWNER, { role: 'jobs', name: 'scheduled-jobs' })).rejects.toThrow(/purpose/)
+    expect(await t.tools.hireAgent(OWNER, { role: 'backend', framework: 'node' })).toContain('node-backend already exists')
+    const out = await t.tools.hireAgent(OWNER, { role: 'jobs', name: 'scheduled-jobs', purpose: 'Nightly DB cleanup', project: 'YachtYo' })
+    expect(out).toContain('Hiring scheduled-jobs (jobs)')
+    expect(hires).toEqual([{ role: 'jobs', framework: undefined, name: 'scheduled-jobs', purpose: 'Nightly DB cleanup', tags: [], project: 'yachtyo', projectName: 'YachtYo' }])
+    expect(await t.tools.hireAgent(OWNER, { role: 'jobs', name: 'scheduled-jobs', purpose: 'again' })).toContain('being hired already')
+    finish()
+    await new Promise((r) => setTimeout(r, 0))
+    t.tools.registerUser(OWNER, JOE)
+    await expect(t.tools.hireAgent(JOE, { role: 'frontend', framework: 'vue' })).rejects.toThrow(/owner or admin/)
+    expect(hires).toHaveLength(1)
   })
 })

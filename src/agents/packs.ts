@@ -13,6 +13,13 @@ const manifestSchema = z.object({
   // The pack's own version (e.g. 1.2.0), raised when its role or skills change.
   version: z.union([z.string(), z.number()]).transform(String).optional(),
   status: z.enum(['draft', 'ready']).default('draft'),
+  // Federated agents (src/agents/federated.ts): the part of a project it works on, what it
+  // specializes in, and where it came from.
+  role: z.string().optional(),
+  frameworks: z.array(z.string()).default([]),
+  traits: z.array(z.string()).default([]),
+  clonedFrom: z.string().optional(),
+  hiredFor: z.string().optional(),
   stacks: z.array(z.string()).default(['any']),
   detect: z.array(z.string()).default([]),
   toolchain: z.object({ check: z.string().optional(), image: z.string().optional() }).optional(),
@@ -77,6 +84,19 @@ export function rolePrompt(dirs: string[], role: string): { prompt: string; skil
       const legacy = join(d, `${role}.md`)
       if (existsSync(legacy)) return { prompt: readFileSync(legacy, 'utf8'), skillFiles: [] }
     }
+    const generic = genericRoleOf(role)
+    if (generic && generic !== role) return rolePrompt(dirs, generic)
   }
   return { prompt: '', skillFiles: [] }
+}
+
+// The generic agents every engine ships with. A specialist is named after its framework
+// and role (react-frontend, node-backend, postgres-db, react-frontend-with-redux), so
+// when a specialist can't be found (the federated repo is gone, say) the generic agent
+// for that role stands in rather than an agent with no instructions.
+export const GENERIC_ROLES = ['architect', 'bootstrap', 'frontend', 'backend', 'db', 'qa', 'devops'] as const
+
+export function genericRoleOf(name: string): string | null {
+  const parts = name.toLowerCase().split('-')
+  return GENERIC_ROLES.find((r) => parts.includes(r)) ?? null
 }

@@ -304,6 +304,33 @@ describe('bootstrap runner', () => {
     expect(String(t.items[0]!.fields['System.Description'])).toContain('POST AGENT SUMMARY')
   })
 
+  it('assigns specialist agents before publishing, and a failure there never stops the setup', async () => {
+    const t = setup(readyAgent)
+    const seen: string[] = []
+    t.deps.assignAgents = async (dir, slug) => {
+      seen.push(slug)
+      expect(existsSync(join(dir, '.agents/project.yaml'))).toBe(true)
+      return { changes: [{ tier: 'frontend', from: 'frontend', to: 'react-frontend', tags: ['react'], hired: false }], gaps: [{ tier: 'db', wanted: 'mysql-db', error: 'budget' }], hires: [], costUsd: 0.5 }
+    }
+    await runBootstrap({ project: t.project, workItemId: 42, repoUrl: REPO }, t.deps)
+    const state = JSON.parse(registry.get('p-anchor')!.state!)
+    expect(seen).toEqual(['anchor-erp'])
+    expect(state.done).toEqual(['clone', 'detect', 'scaffold', 'provision', 'build', 'assign', 'publish', 'host', 'finish'])
+    expect(state.agents).toEqual({ frontend: 'react-frontend' })
+    expect(state.costUsd).toBe(1.75)
+    expect(state.steps.find((s: { name: string }) => s.name === 'assign agents')).toMatchObject({ status: 'ok', costUsd: 0.5, error: expect.stringContaining('mysql-db could not be hired') })
+
+    registry.remove('p-anchor')
+    const t2 = setup(readyAgent)
+    t2.deps.assignAgents = async () => {
+      throw new Error('federated repo unreachable')
+    }
+    expect(await runBootstrap({ project: t2.project, workItemId: 42, repoUrl: REPO }, t2.deps)).toContain('bootstrapped')
+    const s2 = JSON.parse(registry.get('p-anchor')!.state!)
+    expect(registry.get('p-anchor')!.status).toBe('active')
+    expect(s2.steps.find((s: { name: string }) => s.name === 'assign agents').error).toMatch(/keep their generic agents\): federated repo unreachable/)
+  })
+
   it('without a GitHub repo: inits local git with a local origin, never clones, and still hosts', async () => {
     const t = setup(readyAgent, [
       story(42, { 'System.TeamProject': 'Anchor ERP', 'System.Tags': 'autobuild; no-repo', 'System.Title': 'Initialize Anchor ERP', 'System.Description': 'Repo: none' }),

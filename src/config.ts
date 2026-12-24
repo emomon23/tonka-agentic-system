@@ -1,3 +1,4 @@
+import { join } from 'node:path'
 import { z } from 'zod'
 import { parseStoredTriggers } from './project/triggers.js'
 
@@ -101,6 +102,16 @@ const schema = z.object({
     .default('')
     .transform((v) => v.split(',').map((s) => s.trim()).filter(Boolean)),
   ROLES_DIR: z.string().default('./roles'),
+  // The federated agents repo (src/agents/federated.ts): the global agent definitions,
+  // guardrails and per-project overrides, cloned to FEDERATED_AGENTS_DIR and pulled before
+  // every agent run. Unset = only the folders above.
+  FEDERATED_AGENTS_REPO: z.string().optional(),
+  FEDERATED_AGENTS_DIR: z.string().optional(),
+  // Hiring (src/agents/hire.ts): when a new project needs a specialist that doesn't exist,
+  // the recruiter agent writes one into the federated repo (active at once; the owner is
+  // told). Only with a federated repo. HIRE_BUDGET_USD caps each hire.
+  AGENT_HIRING: z.enum(['on', 'off']).default('on'),
+  HIRE_BUDGET_USD: z.coerce.number().positive().default(2),
   PLAYBOOKS_DIR: z.string().default('./playbooks'),
   // Apps are served at <slug>.<APPS_DOMAIN>.
   APPS_DOMAIN: z.string().min(1).default('localhost'),
@@ -157,7 +168,12 @@ export type Config = z.infer<typeof schema>
 
 // Where agent packs are looked up, in order.
 export const stackDirs = (c: Pick<Config, 'EXTRA_STACKS_DIRS' | 'STACKS_DIR'>) => [...c.EXTRA_STACKS_DIRS, c.STACKS_DIR]
-export const agentDirs = (c: Pick<Config, 'EXTRA_AGENTS_DIRS' | 'AGENTS_DIR' | 'ROLES_DIR'>) => [...c.EXTRA_AGENTS_DIRS, c.AGENTS_DIR, c.ROLES_DIR]
+export const federatedDir = (c: Pick<Config, 'FEDERATED_AGENTS_REPO' | 'FEDERATED_AGENTS_DIR' | 'DATA_DIR'>): string | null =>
+  c.FEDERATED_AGENTS_REPO ? (c.FEDERATED_AGENTS_DIR ?? join(c.DATA_DIR, 'federated')) : null
+export const agentDirs = (c: Pick<Config, 'EXTRA_AGENTS_DIRS' | 'AGENTS_DIR' | 'ROLES_DIR'> & Partial<Pick<Config, 'FEDERATED_AGENTS_REPO' | 'FEDERATED_AGENTS_DIR' | 'DATA_DIR'>>) => {
+  const fed = c.FEDERATED_AGENTS_REPO ? federatedDir({ FEDERATED_AGENTS_REPO: c.FEDERATED_AGENTS_REPO, FEDERATED_AGENTS_DIR: c.FEDERATED_AGENTS_DIR, DATA_DIR: c.DATA_DIR ?? './data' }) : null
+  return [...(fed ? [join(fed, 'agents')] : []), ...c.EXTRA_AGENTS_DIRS, c.AGENTS_DIR, c.ROLES_DIR]
+}
 
 // Settings that are required only for some choices of tracker or code host.
 function missingFor(c: Config): string[] {

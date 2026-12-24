@@ -14,6 +14,7 @@ import { enqueue } from '../src/queue/events.js'
 import { Registry } from '../src/router/registry.js'
 import { SiteAccess } from '../src/hosting/siteAccess.js'
 import { fakeAdo, silentLog, story } from './helpers.js'
+import { textHash } from '../src/agents/edit.js'
 
 const OWNER = 'jordan@example.com'
 const JESSY = 'jessy@client.example'
@@ -502,7 +503,7 @@ describe('site visibility: public, private (dashboard sign-in), unpublished', ()
     expect((await t.app.inject({ url: '/api/project/p-yy/settings', headers: { cookie: pat } })).json()).toMatchObject({ canSetVisibility: false })
     const r = await save(t, pat, 'private')
     expect(r.statusCode).toBe(403)
-    expect(r.json().error).toContain('Only the owner or an admin')
+    expect(r.json().error).toContain('Only the owner, an admin or someone with full access')
     expect(t.changes).toEqual([])
   })
 
@@ -597,9 +598,185 @@ describe('Agents page routes', () => {
     expect((await t.app.inject({ url: '/api/agents', headers: { cookie: cc } })).statusCode).toBe(404)
   })
 
+  it('Assign best agents: owner and admins see the plan and commit one project at a time', async () => {
+    const applied: { slug: string; by: string }[] = []
+    const plan = (projects: { ado_project_id: string; name: string; slug: string; folder: string }[]) =>
+      projects.map((p) => ({
+        projectId: p.ado_project_id,
+        name: p.name,
+        slug: p.slug,
+        folder: p.folder,
+        base: 'main',
+        changes: p.slug === 'yachtyo' ? [{ tier: 'frontend', from: 'frontend', to: 'react-frontend', tags: ['react'], sameAsCurrent: true, todayPlusGuardrails: true }] : [],
+        kept: p.slug === 'erp-anchor' ? [{ tier: 'frontend', agent: 'frontend', tags: ['angular'], reason: 'no specialist', hire: 'angular-frontend' }] : [],
+      }))
+    const t = setup(undefined, undefined, BASE, { agents: { ...agents, assign: { plan, apply: async (p: { slug: string }, by: string) => (applied.push({ slug: p.slug, by }), 'abcdef1234') } } })
+    const cookie = t.cookieOf(await t.signIn(OWNER))
+    const list = (await t.app.inject({ url: '/agents', headers: { cookie } })).body
+    expect(list).toContain('Assign best agents')
+    expect(list).toContain('data-assign="p-yy"')
+    expect(list).not.toContain('data-assign="p-erp"')
+    expect(list).toContain('no angular-frontend yet')
+    const ok = await t.app.inject({ method: 'POST', url: '/api/agents/assign', headers: { cookie }, payload: { projectId: 'p-yy' } })
+    expect(ok.statusCode).toBe(200)
+    expect(JSON.parse(ok.body).message).toBe('YachtYo: frontend: frontend → react-frontend. Committed abcdef12; stories use them from the next run.')
+    expect(applied).toEqual([{ slug: 'yachtyo', by: 'the owner' }])
+    expect(JSON.parse((await t.app.inject({ method: 'POST', url: '/api/agents/assign', headers: { cookie }, payload: { projectId: 'p-erp' } })).body).message).toMatch(/already has its best agent/)
+    expect((await t.app.inject({ method: 'POST', url: '/api/agents/assign', headers: { cookie }, payload: { projectId: 'nope' } })).statusCode).toBe(404)
+
+    await t.tools.registerUser(OWNER, 'dev@example.com', 'member')
+    const mc = t.cookieOf(await t.signIn('dev@example.com'))
+    expect((await t.app.inject({ url: '/agents', headers: { cookie: mc } })).body).not.toContain('Assign best agents')
+    expect((await t.app.inject({ method: 'POST', url: '/api/agents/assign', headers: { cookie: mc }, payload: { projectId: 'p-yy' } })).statusCode).toBe(403)
+    expect(applied).toHaveLength(1)
+  })
+
+  it('Hire an agent: owner and admins start a hire from the Agents page and see how it went', async () => {
+    let finish: (v: { name: string; commit: string; costUsd: number; existing: boolean }) => void = () => undefined
+    const asked: unknown[] = []
+    const hire = (r: unknown) => (asked.push(r), new Promise<{ name: string; commit: string; costUsd: number; existing: boolean }>((res) => (finish = res)))
+    const t = setup(undefined, undefined, BASE, { agents: { ...agents, hire } })
+    const cookie = t.cookieOf(await t.signIn(OWNER))
+    const page = (await t.app.inject({ url: '/agents', headers: { cookie } })).body
+    expect(page).toContain('Hire an agent')
+    expect(page).toContain('"frontend":["angular","vue","svelte","react"]')
+    const post = (payload: object, c = cookie) => t.app.inject({ method: 'POST', url: '/api/agents/hire', headers: { cookie: c }, payload })
+    expect((await post({ role: 'frontend', framework: 'cobol' })).statusCode).toBe(400)
+    expect((await post({ role: 'qa', framework: 'playwright' })).statusCode).toBe(400)
+    expect((await post({ role: 'frontend', framework: 'angular' })).statusCode).toBe(200)
+    expect(asked).toEqual([{ role: 'frontend', framework: 'angular', tags: ['angular'] }])
+    expect((await post({ role: 'frontend', framework: 'angular' })).statusCode).toBe(409) // already running
+    const running = JSON.parse((await t.app.inject({ url: '/api/agents/hires', headers: { cookie } })).body).hires
+    expect(running[0]).toMatchObject({ name: 'angular-frontend', status: 'running' })
+    finish({ name: 'angular-frontend', commit: 'abcdef1234', costUsd: 0.62, existing: false })
+    await new Promise((r) => setTimeout(r, 10))
+    const done = JSON.parse((await t.app.inject({ url: '/api/agents/hires', headers: { cookie } })).body).hires
+    expect(done[0]).toMatchObject({ status: 'done', message: 'Hired, active now. Cost $0.62; commit abcdef1.' })
+
+    await t.tools.registerUser(OWNER, 'dev2@example.com', 'member')
+    const mc = t.cookieOf(await t.signIn('dev2@example.com'))
+    expect((await t.app.inject({ url: '/agents', headers: { cookie: mc } })).body).not.toContain('Hire an agent')
+    expect((await post({ role: 'frontend', framework: 'vue' }, mc)).statusCode).toBe(403)
+    expect(asked).toHaveLength(1)
+  })
+
+  it('editing agents: pages, saves as commits, and only the owner and admins', async () => {
+    const fedDir = mkdtempSync(join(tmpdir(), 'fedportal-'))
+    mkdirSync(join(fedDir, 'agents', 'architect', 'skills'), { recursive: true })
+    writeFileSync(join(fedDir, 'agents', 'architect', 'agent.yaml'), 'name: architect\nversion: 1.0.0\nstatus: ready\nrole: architect\n')
+    writeFileSync(join(fedDir, 'agents', 'architect', 'role.md'), '# Role: architect\nPlan <well>.')
+    writeFileSync(join(fedDir, 'agents', 'architect', 'skills', 'contracts.md'), '# Contracts')
+    const commits: { message: string; files: string[]; remove: string[] }[] = []
+    const fed = {
+      dir: fedDir,
+      sync: async () => 'abc',
+      publish: async (files: Record<string, string>, message: string, o?: { remove?: string[]; check?: (d: string) => void }) => {
+        await o?.check?.(fedDir)
+        commits.push({ message, files: Object.keys(files), remove: o?.remove ?? [] })
+        return 'f00dfeed12'
+      },
+    }
+    const importSkill = async (url: string) => ({ name: 'imported', text: `# from ${url}`, source: 'https://github.com/o/r/blob/main/SKILL.md' })
+    const t = setup(undefined, undefined, BASE, { agents: { dirs: [join(fedDir, 'agents'), './agents'], builtInDir: './agents', model: 'm', federatedDir: fedDir, fed, importSkill } })
+    const cookie = t.cookieOf(await t.signIn(OWNER))
+    const page = (await t.app.inject({ url: '/agents/architect', headers: { cookie } })).body
+    expect(page).toContain('Edit role.md')
+    expect(page).toContain('Plan &lt;well&gt;.')
+    expect(page).toContain('data-post="/api/agents/architect/skills"')
+    expect(page).toContain('<h2>Projects')
+    expect((await t.app.inject({ url: '/agents/new', headers: { cookie } })).body).toContain('data-post="/api/agents/new"')
+    const proj = await t.app.inject({ url: '/agents/projects/p-yy', headers: { cookie } })
+    expect(proj.statusCode).toBe(200)
+    expect(proj.body).toContain('YachtYo')
+    expect((await t.app.inject({ url: '/agents/projects/nope', headers: { cookie } })).statusCode).toBe(404)
+
+    const post = (url: string, payload: object, c = cookie) => t.app.inject({ method: 'POST', url, headers: { cookie: c }, payload })
+    const role = await post('/api/agents/architect/role', { text: '# Role: architect\nPlan better.', baseHash: textHash('# Role: architect\nPlan <well>.') })
+    expect(role.statusCode).toBe(200)
+    expect(JSON.parse(role.body).message).toBe("Saved architect's role. Committed f00dfeed; agents use it from their next run.")
+    expect(commits[0]).toMatchObject({ message: 'Edit architect role\n\nEdited by the owner from the dashboard.', files: ['agents/architect/role.md', 'agents/architect/agent.yaml'] })
+    expect((await post('/api/agents/architect/role', { text: 'x', baseHash: 'stale' })).statusCode).toBe(409)
+    expect((await post('/api/agents/architect/skills', { skill: 'yy-rules', text: '# YachtYo rules', baseHash: '', projectId: 'p-yy' })).statusCode).toBe(200)
+    expect(commits[1]!.files).toEqual(['projects/yachtyo/agents/architect/skills/yy-rules.md'])
+    expect((await post('/api/agents/architect/skills/delete', { skill: 'contracts', baseHash: textHash('# Contracts') })).statusCode).toBe(200)
+    expect(commits[2]!.remove).toEqual(['agents/architect/skills/contracts.md'])
+    const created = JSON.parse((await post('/api/agents/new', { name: 'angular-frontend', role: 'frontend', frameworks: 'angular', rolePrompt: '# Role: Angular', skills: [{ name: 'ng', text: '# ng' }] })).body)
+    expect(created.redirect).toBe('/agents/angular-frontend')
+    expect(commits[3]!.files).toEqual(['agents/angular-frontend/agent.yaml', 'agents/angular-frontend/role.md', 'agents/angular-frontend/skills/ng.md'])
+    expect((await post('/api/agents/new', { name: 'new', role: 'frontend', rolePrompt: 'x' })).statusCode).toBe(400)
+    expect(JSON.parse((await post('/api/skill-import', { url: 'https://skills.sh/o/r/x' })).body)).toMatchObject({ name: 'imported' })
+    expect((await post('/api/agents/architect/skills', { skill: 'x', text: 'y', baseHash: '', projectId: 'nope' })).statusCode).toBe(404)
+
+    await t.tools.registerUser(OWNER, 'dev3@example.com', 'member')
+    const mc = t.cookieOf(await t.signIn('dev3@example.com'))
+    expect((await t.app.inject({ url: '/agents/architect', headers: { cookie: mc } })).body).not.toContain('Edit role.md')
+    for (const [url, body] of [['/api/agents/architect/role', { text: 'x', baseHash: '' }], ['/api/agents/new', { name: 'z' }], ['/api/skill-import', { url: 'o/r@x' }]] as const)
+      expect((await post(url, body, mc)).statusCode).toBe(403)
+    expect(commits).toHaveLength(4)
+  })
+
   it('the dashboard has the Agents link', async () => {
     const t = setup()
     const cookie = t.cookieOf(await t.signIn(OWNER))
     expect((await t.app.inject({ url: '/', headers: { cookie } })).body).toContain('<a id="agentslink" href="/agents" hidden')
+  })
+})
+
+describe('the Access page', () => {
+  it('the owner gives whole-dashboard or per-project access at a level, and the levels hold', async () => {
+    const t = setup()
+    const owner = t.cookieOf(await t.signIn(OWNER))
+    const page = await t.app.inject({ url: '/access', headers: { cookie: owner } })
+    expect(page.statusCode).toBe(200)
+    expect(page.body).toContain('Give someone access')
+    expect(page.body).toContain('value="p-yy"')
+    const post = (url: string, payload: object, cookie = owner) => t.app.inject({ method: 'POST', url, headers: { cookie }, payload })
+
+    // Read-only on one project.
+    const ro = await post('/api/access/grant', { email: 'Reader@Example.com ', scope: 'projects', projects: ['p-yy', 'nope'], access: 'read' })
+    expect(ro.json().message).toBe('reader@example.com now has read-only to YachtYo.')
+    const rc = t.cookieOf(await t.signIn('reader@example.com'))
+    const st = (await t.app.inject({ url: '/api/state', headers: { cookie: rc } })).json()
+    expect(st.projects.map((p: { id: string; access: string; canEditTriggers: boolean }) => [p.id, p.access, p.canEditTriggers])).toEqual([['p-yy', 'read', false]])
+    expect((await post('/api/project/p-yy/pause', { paused: true }, rc)).json().error).toMatch(/read-only access to YachtYo/)
+    expect((await post('/api/story/p-yy/11/retry', {}, rc)).json().error).toMatch(/read-only/)
+    expect((await post('/api/project/p-yy/settings', { architect: 'on-save', build: 'after-architect' }, rc)).statusCode).toBe(403)
+    expect((await t.app.inject({ url: '/api/story/p-yy/11', headers: { cookie: rc } })).statusCode).toBe(200)
+    expect((await t.app.inject({ url: '/access', headers: { cookie: rc } })).statusCode).toBe(403)
+    expect((await post('/api/access/grant', { email: 'x@example.com', scope: 'all', access: 'full' }, rc)).statusCode).toBe(403)
+    await expect(t.tools.createProject('reader@example.com', { name: 'New One' } as Parameters<typeof t.tools.createProject>[1])).rejects.toThrow(/whole dashboard/)
+
+    // Read & write on the whole dashboard: every project, changes allowed, no deleting.
+    expect((await post('/api/access/grant', { email: 'writer@example.com', scope: 'all', access: 'write' })).statusCode).toBe(200)
+    const wc = t.cookieOf(await t.signIn('writer@example.com'))
+    const ws = (await t.app.inject({ url: '/api/state', headers: { cookie: wc } })).json()
+    expect(ws.me.accessLabel).toBe('Read & write (no delete)')
+    expect(ws.projects.map((p: { access: string; canEditTriggers: boolean }) => [p.access, p.canEditTriggers])).toEqual([['write', true], ['write', true]])
+    expect((await post('/api/project/p-erp/pause', { paused: true }, wc)).statusCode).toBe(200)
+    expect((await post('/api/project/p-yy/settings', { architect: 'on-save', build: 'after-architect' }, wc)).statusCode).toBe(200)
+    await expect(t.tools.deleteProject('writer@example.com', 'YachtYo')).rejects.toThrow(/deleting needs full access/)
+    expect((await post('/api/project/p-yy/settings', { architect: 'on-save', build: 'after-architect', visibility: 'private' }, wc)).statusCode).toBe(403)
+    // Granting others still needs the owner.
+    await expect(t.tools.grantProject('writer@example.com', 'z@example.com', 'YachtYo')).rejects.toThrow(/Only the owner of YachtYo/)
+
+    // Full access may delete (it gets the confirmation step).
+    await post('/api/access/grant', { email: 'writer@example.com', scope: 'projects', projects: ['p-yy'], access: 'full' })
+    expect(await t.tools.deleteProject('writer@example.com', 'YachtYo')).toMatch(/confirm/i)
+    expect(t.store.projectAccess('writer@example.com', 'p-erp')).toBe('write')
+
+    const list = (await t.app.inject({ url: '/access', headers: { cookie: owner } })).body
+    expect(list).toContain('<b>Whole dashboard:</b> Read &amp; write (no delete)')
+    expect(list).toContain('YachtYo: Full access')
+    expect(list).toContain('YachtYo: Read-only')
+
+    // Remove one project, the whole-dashboard grant, then the person.
+    expect((await post('/api/access/revoke', { email: 'reader@example.com', projectId: 'p-yy' })).json().message).toBe('reader@example.com no longer has access to YachtYo.')
+    expect((await t.app.inject({ url: '/api/state', headers: { cookie: rc } })).json().projects).toEqual([])
+    await post('/api/access/grant', { email: 'writer@example.com', scope: 'all', access: null })
+    expect((await t.app.inject({ url: '/api/state', headers: { cookie: wc } })).json().projects.map((p: { id: string }) => p.id)).toEqual(['p-yy'])
+    expect((await post('/api/access/remove', { email: 'writer@example.com' })).statusCode).toBe(200)
+    expect((await t.app.inject({ url: '/api/state', headers: { cookie: wc } })).statusCode).toBe(401)
+    expect((await post('/api/access/remove', { email: OWNER })).statusCode).toBe(400)
+    expect((await post('/api/access/grant', { email: 'not-an-email', scope: 'all', access: 'read' })).statusCode).toBe(400)
   })
 })

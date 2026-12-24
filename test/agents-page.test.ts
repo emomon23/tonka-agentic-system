@@ -2,7 +2,8 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { agentDetail, agentDetailHtml, agentOfStep, agentsListHtml, buildAgents } from '../src/portal/agents.js'
+import { agentDetail, agentOfStep, agentsListHtml, buildAgents } from '../src/portal/agents.js'
+import { agentDetailHtml, projectAgentBlock } from '../src/portal/agentEditor.js'
 import type { StepLog } from '../src/steps.js'
 
 function fixture() {
@@ -105,5 +106,26 @@ describe('Agents page', () => {
     expect(html).toContain('#7 Add &lt;invoices&gt;')
     expect(html).not.toContain('<invoices>')
     expect(agentDetail(list, input.dirs, 'nope')).toBeNull()
+  })
+
+  it("a project's version of an agent: As Is, or its own role and skills to edit and remove", () => {
+    const global = { role: { name: 'role', text: '# global', hash: 'g1' }, skills: [{ name: 'api', text: '# API', hash: 'a1' }] }
+    const base = { projectId: 'p1', name: 'Harbor', slug: 'harbor', tiers: ['frontend'], repoSkills: [{ name: 'web', file: '.agents/skills/web.md', text: '# web' }] }
+    const none = { role: null, roleHash: '', append: null, skills: [], removeSkills: [] }
+    const asIs = projectAgentBlock('react-frontend', { ...base, override: none }, global, true)
+    expect(asIs).toContain('<b>Role:</b> As Is')
+    expect(asIs).toContain('<b>Skills for this project:</b> As Is')
+    expect(asIs).toContain('Change the role for this project')
+    expect(asIs).toContain('Add a skill for Harbor')
+    expect(asIs).toContain('Conventions from the project')
+    const own = projectAgentBlock('react-frontend', { ...base, override: { ...none, role: '# Harbor role', roleHash: 'h1', skills: [{ name: 'api', text: '# Harbor API', hash: 'b1' }, { name: 'forms', text: '# Forms', hash: 'c1' }] } }, global, true)
+    expect(own).toContain('Own role for Harbor')
+    expect(own).toContain('Use the global role')
+    expect(own).toContain('replaces the global skill')
+    expect(own).toContain('project only')
+    expect(own).toContain('Click again to remove forms')
+    expect(own).toContain('&quot;projectId&quot;:&quot;p1&quot;')
+    const readOnly = projectAgentBlock('react-frontend', { ...base, override: none }, global, false)
+    expect(readOnly).not.toContain('<form')
   })
 })

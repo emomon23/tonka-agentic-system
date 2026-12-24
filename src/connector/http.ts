@@ -469,6 +469,29 @@ export function buildMcpServer(email: string, tools: ConnectorTools, store: Conn
     }))
   }
   server.registerTool(
+    'list_agents',
+    { title: 'List agents', description: 'The agents this server runs on stories: each one\'s role, what it specializes in, and whether it is active.', inputSchema: {} },
+    wrap('list_agents', () => tools.listAgents(email)),
+  )
+  server.registerTool(
+    'hire_agent',
+    {
+      title: 'Hire an agent',
+      description:
+        'Owner or admin: create a new agent. The recruiter agent writes its default role and 3-5 skills, and it is committed to the federated agents repo, active at once (a few minutes, up to the hiring budget; the owner gets an email). ' +
+        'Either a framework specialist (role "frontend", framework "angular" -> angular-frontend) or a new kind of work (role "jobs", name "scheduled-jobs", purpose "scheduled background jobs, e.g. nightly database cleanup"). ' +
+        'Stories can also add a tier with a new agent by themselves when the architect decides one is needed, so call this only when the user asks for an agent.',
+      inputSchema: {
+        role: z.string().describe('The part of a project it works on: frontend, backend, db, qa, devops, or a new one such as jobs'),
+        framework: z.string().optional().describe('What it specializes in, e.g. angular, vue, dotnet, mysql'),
+        name: z.string().optional().describe('Its name, for a new kind of work (lowercase, dashes)'),
+        purpose: z.string().optional().describe('What it is for (required without a framework)'),
+        project: z.string().optional().describe('The project that needs it, if any'),
+      },
+    },
+    wrap('hire_agent', (a: { role: string; framework?: string; name?: string; purpose?: string; project?: string }) => tools.hireAgent(email, a)),
+  )
+  server.registerTool(
     'start_story',
     {
       title: 'Start a story written in Google Drive',

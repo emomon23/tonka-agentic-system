@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { listPacks, type AgentPack } from '../agents/packs.js'
-import { parseProjectConfig, PROJECT_CONFIG_PATH, type ProjectConfig } from '../project/config.js'
+import type { ProjectConfig } from '../project/config.js'
+import { baseConfig } from '../project/baseConfig.js'
+import type { ProjectPlan } from '../agents/migrate.js'
 import type { StepLog } from '../steps.js'
 import { escapeHtml } from '../util/html.js'
 
@@ -68,6 +70,12 @@ export interface AgentSummary {
   updatedAt: string | null
   source: string
   stacks: string[]
+  // Federated agents: the part it works on, what it specializes in, where it came from.
+  role: string | null
+  frameworks: string[]
+  traits: string[]
+  clonedFrom: string | null
+  hiredFor: string | null
   model: string
   packSkills: Skill[]
   uses: AgentUse[]
@@ -75,7 +83,7 @@ export interface AgentSummary {
 }
 
 export interface AgentDetail extends AgentSummary {
-  role: string
+  rolePrompt: string
 }
 
 // Agents the engine runs on its own, whatever the project's tiers say.
@@ -103,15 +111,9 @@ function fingerprint(pack: AgentPack): { hash: string; updatedAt: string | null 
   return { hash: h.digest('hex').slice(0, 8), updatedAt: latest ? new Date(latest).toISOString() : null }
 }
 
-function projectConfig(folder: string): ProjectConfig | null {
-  const file = join(folder, PROJECT_CONFIG_PATH)
-  if (!existsSync(file)) return null
-  try {
-    return parseProjectConfig(readFileSync(file, 'utf8'), file)
-  } catch {
-    return null
-  }
-}
+// The settings stories use: the default branch at origin (agent assignments are committed
+// there), else the working tree.
+const projectConfig = (folder: string): ProjectConfig | null => baseConfig(folder)
 
 const SKILL_NAME = /^[a-z0-9][a-z0-9._-]*$/i
 
@@ -152,6 +154,8 @@ function emptyReport(): AgentReport {
 export function buildAgents(input: {
   dirs: string[]
   builtInDir: string
+  // The federated repo's clone, if any (its agents/ folder is first in dirs).
+  federatedDir?: string | null
   model: string
   projects: AgentProject[]
   runs: AgentRunSource[]
@@ -236,8 +240,13 @@ export function buildAgents(input: {
         version: m.version ?? '1.0.0',
         fingerprint: fp.hash,
         updatedAt: fp.updatedAt,
-        source: parent === builtIn ? 'built-in' : `team (${parent})`,
+        source: parent === builtIn ? 'built-in' : input.federatedDir && parent === resolve(input.federatedDir, 'agents') ? 'federated repo' : `team (${parent})`,
         stacks: m.stacks,
+        role: m.role ?? null,
+        frameworks: m.frameworks,
+        traits: m.traits,
+        clonedFrom: m.clonedFrom ?? null,
+        hiredFor: m.hiredFor ?? null,
         model: input.model,
         packSkills: pack.skillFiles.map((f) => ({ name: basename(f, '.md'), file: join('skills', basename(f)), text: readText(f) })),
         uses,
@@ -251,18 +260,18 @@ export function agentDetail(list: AgentSummary[], dirs: string[], name: string):
   const a = list.find((x) => x.name === name)
   if (!a) return null
   const pack = listPacks(dirs).find((p) => p.manifest.name === name)
-  return { ...a, role: pack ? readText(pack.rolePath) : '' }
+  return { ...a, rolePrompt: pack ? readText(pack.rolePath) : '' }
 }
 
 // ---- pages ----------------------------------------------------------------------------------
 
-const money = (n: number | null) => (n === null ? '–' : `$${n.toFixed(2)}`)
-const when = (iso: string | null) => (iso ? `<time datetime="${escapeHtml(iso)}">${escapeHtml(iso.slice(0, 16).replace('T', ' '))}</time>` : '–')
-const pill = (a: AgentSummary) => (a.active ? '<span class="pill on">Active</span>' : '<span class="pill off">Inactive (draft)</span>')
-const statusPill = (s: string) => `<span class="pill st-${escapeHtml(s)}">${escapeHtml(s)}</span>`
-const fmtTokens = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n))
+export const money = (n: number | null) => (n === null ? '–' : `$${n.toFixed(2)}`)
+export const when = (iso: string | null) => (iso ? `<time datetime="${escapeHtml(iso)}">${escapeHtml(iso.slice(0, 16).replace('T', ' '))}</time>` : '–')
+export const pill = (a: AgentSummary) => (a.active ? '<span class="pill on">Active</span>' : '<span class="pill off">Inactive (draft)</span>')
+export const statusPill = (s: string) => `<span class="pill st-${escapeHtml(s)}">${escapeHtml(s)}</span>`
+export const fmtTokens = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n))
 
-function shell(product: string, title: string, body: string): string {
+export function shell(product: string, title: string, body: string): string {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escapeHtml(product)}: ${escapeHtml(title)}</title>
@@ -285,20 +294,216 @@ function shell(product: string, title: string, body: string): string {
   .grid { display:grid; grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); gap:.75rem }
   .stat { border:1px solid var(--line); border-radius:8px; padding:.6rem .75rem } .stat b { display:block; font-size:1.2rem }
   details { border:1px solid var(--line); border-radius:8px; padding:.5rem .75rem; margin:.5rem 0 }
+  details.card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:.75rem 1.25rem; margin:0 0 1.25rem }
+  details.card > summary { list-style:none; font-weight:400 } details.card > summary::-webkit-details-marker { display:none }
+  details.card > summary h2 { display:inline; margin:0 } details.card > summary::before { content:'▸ '; color:var(--mute) } details.card[open] > summary::before { content:'▾ ' }
+  details.card[open] > summary { margin-bottom:.8rem } details.sub { border:0; padding:0; margin:.75rem 0 0 } details.sub > summary { font-weight:600 }
+  textarea { width:100%; min-height:14rem; box-sizing:border-box; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:.82rem; line-height:1.45; padding:.6rem; border:1px solid #c8cdd6; border-radius:6px }
+  input[type=text], select { padding:.35rem .5rem; border:1px solid #c8cdd6; border-radius:6px; font:inherit } input[type=text] { min-width:14rem }
+  button, a.button { display:inline-block; padding:.35rem .8rem; border-radius:6px; border:1px solid #c8cdd6; background:#fff; cursor:pointer; font:inherit; font-size:.88rem; color:var(--ink); text-decoration:none }
+  button.primary, a.button.primary { background:#2b59c3; border-color:#2b59c3; color:#fff } button.danger { color:var(--bad) } button:disabled { opacity:.6; cursor:default }
+  .row { display:flex; gap:.5rem; align-items:center; flex-wrap:wrap; margin:.5rem 0 } .editor { margin:.6rem 0; padding:.75rem; background:#fafbfc; border:1px dashed #c8cdd6; border-radius:8px }
+  .msg { color:var(--mute); font-size:.85rem } label.f { display:block; margin:.5rem 0 .2rem; font-weight:600; font-size:.88rem }
   summary { cursor:pointer; font-weight:600 } .doc { white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:.82rem; line-height:1.45; margin:.6rem 0 0; max-height: 36rem; overflow:auto; background:#fafbfc; padding:.75rem; border-radius:6px }
 </style></head>
 <body>
-<header><h1>${escapeHtml(title)}</h1><a href="/">← Dashboard</a>${title === 'Agents' ? '' : '<a href="/agents">← Agents</a>'}</header>
+<header><h1>${escapeHtml(title)}</h1><a href="/">← Dashboard</a>${title === 'Agents' || title === 'Access' ? '' : '<a href="/agents">← Agents</a>'}</header>
 <main>${body}</main>
+<script>${CLIENT_JS}</script>
 </body></html>`
 }
 
-export function agentsListHtml(product: string, agents: AgentSummary[]): string {
+// The pages' shared behaviour (no dialogs): [data-toggle] shows/hides an element; forms
+// and buttons with data-post send JSON to that URL (a button with data-confirm needs a
+// second click); [data-import] fetches a skill from a link into its [data-skillbox].
+const CLIENT_JS = `(function () {
+  function post(url, body) {
+    return fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+      .then(function (r) { return r.json().catch(function () { return {} }).then(function (j) { if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status)); return j }) })
+  }
+  function say(el, t) { var m = el && (el.querySelector('.msg') || (el.parentNode && el.parentNode.querySelector('.msg'))); if (m) m.textContent = t }
+  function done(b, f) { return function (j) { say(f || b, j.message || 'Done.'); setTimeout(function () { if (j.redirect) location.href = j.redirect; else location.reload() }, 900) } }
+  function fail(b, f) { return function (err) { say(f || b, err.message); if (b) { b.disabled = false; if (b.dataset.label) { b.textContent = b.dataset.label; delete b.dataset.armed } } } }
+  document.addEventListener('click', function (e) {
+    var t = e.target.closest('[data-toggle]')
+    if (t) { e.preventDefault(); var el = document.getElementById(t.dataset.toggle); if (el) { el.hidden = !el.hidden; var ta = el.querySelector('textarea,input[type=text]'); if (!el.hidden && ta) ta.focus() } return }
+    var add = e.target.closest('[data-addskill]')
+    if (add) { e.preventDefault(); var tpl = document.getElementById('skill-tpl'); var box = document.getElementById(add.dataset.addskill); if (tpl && box) box.appendChild(tpl.content.cloneNode(true)); return }
+    var rm = e.target.closest('[data-removerow]')
+    if (rm) { e.preventDefault(); rm.closest('[data-skillbox]').remove(); return }
+    var imp = e.target.closest('button[data-import]')
+    if (imp) {
+      e.preventDefault()
+      var f = imp.closest('[data-skillbox]'); var url = f.querySelector('[name=importUrl]').value.trim()
+      if (!url) { say(f, 'Paste a skills.sh or GitHub link first.'); return }
+      imp.disabled = true; say(f, 'Fetching...')
+      post('/api/skill-import', { url: url }).then(function (j) {
+        f.querySelector('[name=skill]').value = j.name; f.querySelector('[name=text]').value = j.text
+        var s = f.querySelector('[name=source]'); if (s) s.value = j.source
+        say(f, 'Copied from ' + j.source + '. Read it, change the name if you like, then save.' + (j.note ? ' (' + j.note + ')' : '')); imp.disabled = false
+      }, function (err) { say(f, err.message); imp.disabled = false })
+      return
+    }
+    var b = e.target.closest('button[data-post]')
+    if (b) {
+      e.preventDefault()
+      if (b.dataset.confirm && !b.dataset.armed) { b.dataset.armed = '1'; b.dataset.label = b.textContent; b.textContent = b.dataset.confirm; setTimeout(function () { if (b.dataset.armed) { delete b.dataset.armed; b.textContent = b.dataset.label } }, 5000); return }
+      b.disabled = true; post(b.dataset.post, JSON.parse(b.dataset.body || '{}')).then(done(b), fail(b))
+    }
+  })
+  document.addEventListener('submit', function (e) {
+    var f = e.target
+    if (!f.dataset || !f.dataset.post) return
+    e.preventDefault()
+    var body = JSON.parse(f.dataset.body || '{}')
+    if (f.dataset.kind === 'new-agent') {
+      f.querySelectorAll('[name]').forEach(function (i) { if (!i.closest('[data-skillbox]')) body[i.name] = i.value })
+      body.skills = []
+      f.querySelectorAll('[data-skillbox]').forEach(function (s) {
+        var n = s.querySelector('[name=skill]').value.trim(), tx = s.querySelector('[name=text]').value, src = s.querySelector('[name=source]')
+        if (n || tx.trim()) body.skills.push({ name: n, text: tx, source: (src && src.value) || undefined })
+      })
+    } else f.querySelectorAll('[name]').forEach(function (i) {
+      if (i.name === 'importUrl') return
+      if (i.type === 'checkbox') { body[i.name] = body[i.name] || []; if (i.checked) body[i.name].push(i.value); return }
+      if (i.type === 'radio') { if (i.checked) body[i.name] = i.value; return }
+      body[i.name] = i.value
+    })
+    var btn = f.querySelector('button[type=submit]'); if (btn) btn.disabled = true
+    say(f, 'Saving...'); post(f.dataset.post, body).then(done(btn, f), fail(btn, f))
+  })
+})()`
+
+// A section that opens and closes.
+export const card = (title: string, body: string, opts: { open?: boolean; id?: string } = {}) =>
+  `<details class="card"${opts.open === false ? '' : ' open'}${opts.id ? ` id="${escapeHtml(opts.id)}"` : ''}><summary><h2>${title}</h2></summary>${body}</details>`
+
+export interface FederatedInfo {
+  repo: string | null
+  commit: string | null
+  syncedAt: string | null
+  error: string | null
+}
+
+// Role and specialty, and where a specialist came from.
+export function badges(a: AgentSummary): string {
+  const spec = [...a.frameworks, ...a.traits]
+  const out = [
+    a.role && spec.length ? `<span class="pill">${escapeHtml(a.role)}: ${escapeHtml(spec.join(', '))}</span>` : '',
+    a.hiredFor ? `<span class="pill st-running">hired for ${escapeHtml(a.hiredFor)}</span>` : '',
+    a.clonedFrom ? `<span class="pill">cloned from ${escapeHtml(a.clonedFrom)}</span>` : '',
+  ].filter(Boolean)
+  return out.length ? `<div>${out.join(' ')}</div>` : ''
+}
+
+// "Assign best agents": for each project, the specialists its tiers would get. Owner and
+// admins only; each Assign commits the project's .agents/project.yaml.
+export function assignSectionHtml(plans: ProjectPlan[]): string {
+  const rows = plans
+    .map((p) => {
+      if (p.error) return `<tr><td><a href="/agents/projects/${encodeURIComponent(p.projectId)}">${escapeHtml(p.name)}</a></td><td colspan="2" class="mute">${escapeHtml(p.error)}</td></tr>`
+      const changes = p.changes
+        .map((c) => `<div><code>${escapeHtml(c.tier)}</code>: ${escapeHtml(c.from)} → <b>${escapeHtml(c.to)}</b> <span class="mute">(${escapeHtml(c.tags.join(', '))})</span> ${c.sameAsCurrent ? '<span class="pill on">same instructions</span>' : '<span class="pill st-blocked">different instructions</span>'}</div>`)
+        .join('')
+      const needs = p.kept.filter((k) => k.hire).map((k) => `<div class="mute"><code>${escapeHtml(k.tier)}</code>: no ${escapeHtml(k.hire!)} yet; one is hired when a new project needs it</div>`).join('')
+      const action = p.changes.length ? `<button data-assign="${escapeHtml(p.projectId)}" data-name="${escapeHtml(p.name)}">Assign</button>` : '<span class="mute">Up to date</span>'
+      return `<tr><td><a href="/agents/projects/${encodeURIComponent(p.projectId)}"><b>${escapeHtml(p.name)}</b></a><div class="mute">its agents and skills</div></td><td>${changes || '<span class="mute">Every tier has its best agent.</span>'}${needs}</td><td>${action}</td></tr>`
+    })
+    .join('')
+  return card(
+    'Assign best agents',
+    `<p class="mute">Select a project to see the agents assigned to it and their skills, and to change a skill or the role for that project only. The specialist each project's tiers would get, from what each tier is built with. Assign commits the new agent names to the project's <code>.agents/project.yaml</code> (one commit, revertible); stories pick them up from the next run. "Different instructions" means the specialist's role or skills differ from the agent the tier has today.</p>
+<table><thead><tr><th>Project</th><th>Changes</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="3" class="mute">No projects.</td></tr>'}</tbody></table>
+<p id="assign-msg" class="mute"></p>
+<script>
+document.querySelectorAll('button[data-assign]').forEach(function (b) {
+  b.addEventListener('click', function () {
+    b.disabled = true
+    var msg = document.getElementById('assign-msg')
+    msg.textContent = 'Assigning agents for ' + b.dataset.name + '...'
+    fetch('/api/agents/assign', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ projectId: b.dataset.assign }) })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j } }) })
+      .then(function (x) { msg.textContent = x.ok ? x.j.message : (x.j.error || 'That did not work.'); if (x.ok) setTimeout(function () { location.reload() }, 1500); else b.disabled = false })
+      .catch(function (e) { msg.textContent = String(e); b.disabled = false })
+  })
+})
+</script>`,
+  )
+}
+
+// A hire started from the dashboard (kept in memory while the engine runs).
+export interface HireJob {
+  name: string
+  role: string
+  framework: string
+  startedAt: string
+  finishedAt?: string
+  status: 'running' | 'done' | 'failed'
+  message: string
+}
+
+// "Hire an agent": pick a role and framework; the recruiter writes the specialist into the
+// federated repo. Owner and admins only.
+export function hireSectionHtml(frameworks: Record<string, string[]>, agents: AgentSummary[], jobs: HireJob[]): string {
+  const have = new Set(agents.map((a) => a.name))
+  const options = Object.keys(frameworks)
+    .map((r) => `<option value="${escapeHtml(r)}">${escapeHtml(r)}</option>`)
+    .join('')
+  const jobRows = jobs
+    .map(
+      (j) =>
+        `<tr><td>${have.has(j.name) && j.status === 'done' ? `<a href="/agents/${encodeURIComponent(j.name)}"><b>${escapeHtml(j.name)}</b></a>` : `<b>${escapeHtml(j.name)}</b>`}</td><td>${statusPill(j.status === 'done' ? 'ok' : j.status)}</td><td>${when(j.startedAt)}</td><td>${escapeHtml(j.message)}</td></tr>`,
+    )
+    .join('')
+  const taken = JSON.stringify([...have]).replace(/</g, '\\u003c')
+  const fw = JSON.stringify(frameworks).replace(/</g, '\\u003c')
+  return card(
+    'Hire an agent',
+    `<p class="mute">Define a new agent yourself: its role (role.md) and its skills, written here or copied from skills.sh or GitHub. It is committed to the federated repo and is active at once.</p>
+<p><a class="button primary" href="/agents/new">Hire</a></p>
+<details class="sub"${jobs.length ? ' open' : ''}><summary>Or let the recruiter agent write one</summary>
+<p class="mute">The recruiter writes the specialist from the generic agent for the role; the engine checks it keeps every one of that agent's rules. Takes a few minutes and costs up to the hiring budget; you also get an email.</p>
+<p><label>Role <select id="hire-role">${options}</select></label> <label>Framework <select id="hire-fw"></select></label> <button id="hire-go">Hire</button> <span id="hire-name" class="mute"></span></p>
+<p id="hire-msg" class="mute"></p>
+${jobs.length ? `<table><thead><tr><th>Agent</th><th>Status</th><th>Started</th><th></th></tr></thead><tbody>${jobRows}</tbody></table>` : ''}
+<script>
+(function () {
+  var fw = ${fw}, taken = ${taken}
+  var role = document.getElementById('hire-role'), sel = document.getElementById('hire-fw'), go = document.getElementById('hire-go')
+  var nameEl = document.getElementById('hire-name'), msg = document.getElementById('hire-msg')
+  function name() { return sel.value + '-' + role.value }
+  function show() {
+    var n = name(), exists = taken.indexOf(n) >= 0
+    nameEl.textContent = exists ? n + ' already exists' : 'will be named ' + n
+    go.disabled = exists
+  }
+  function fill() {
+    sel.innerHTML = ''
+    fw[role.value].forEach(function (f) { var o = document.createElement('option'); o.value = f; o.textContent = f; sel.appendChild(o) })
+    show()
+  }
+  role.addEventListener('change', fill); sel.addEventListener('change', show); fill()
+  go.addEventListener('click', function () {
+    go.disabled = true
+    msg.textContent = 'Starting...'
+    fetch('/api/agents/hire', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ role: role.value, framework: sel.value }) })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j } }) })
+      .then(function (x) { msg.textContent = x.ok ? x.j.message : (x.j.error || 'That did not work.'); if (x.ok) setTimeout(function () { location.reload() }, 1500); else go.disabled = false })
+      .catch(function (e) { msg.textContent = String(e); go.disabled = false })
+  })
+  ${jobs.some((j) => j.status === 'running') ? 'setTimeout(function () { location.reload() }, 10000)' : ''}
+})()
+</script></details>`,
+    { open: true },
+  )
+}
+
+export function agentsListHtml(product: string, agents: AgentSummary[], fed?: FederatedInfo | null, extra = ''): string {
   const rows = agents
     .map((a) => {
       const r = a.report
       const skills = a.packSkills.length + new Set(a.uses.flatMap((u) => u.skills.map((s) => `${u.projectId}/${s.name}`))).size
-      return `<tr class="click"><td><a href="/agents/${encodeURIComponent(a.name)}"><b>${escapeHtml(a.name)}</b></a><div class="mute">${escapeHtml(a.description)}</div></td>
+      return `<tr class="click"><td><a href="/agents/${encodeURIComponent(a.name)}"><b>${escapeHtml(a.name)}</b></a><div class="mute">${escapeHtml(a.description)}</div>${badges(a)}</td>
 <td>${pill(a)}</td><td>v${escapeHtml(a.version)} <span class="mute">· ${escapeHtml(a.fingerprint)}</span></td>
 <td>${a.uses.length}</td><td>${skills}</td><td>${r.runs}${r.running ? ` <span class="pill st-running">${r.running} running</span>` : ''}</td>
 <td>${r.successRate === null ? '–' : `${r.successRate}%`}</td><td>${money(r.runs ? r.costUsd : null)}</td><td>${r.last ? when(r.last.at) : '–'}</td></tr>`
@@ -308,58 +513,14 @@ export function agentsListHtml(product: string, agents: AgentSummary[]): string 
   return shell(
     product,
     'Agents',
-    `<section><h2>Agents</h2>
+    card(
+      'Agents',
+      `${fed ? `<p class="mute">Definitions come from the federated repo <code>${escapeHtml((fed.repo ?? '').replace(/^https:\/\/github\.com\//, '').replace(/\.git$/, ''))}</code>${fed.commit ? ` at <code>${escapeHtml(fed.commit.slice(0, 7))}</code>` : ''}, pulled before every agent run${fed.syncedAt ? ` (last pull ${when(fed.syncedAt)})` : ''}.${fed.error ? ` <span class="pill off">last pull failed</span> ${escapeHtml(fed.error)}. Agents use the last good copy.` : ''}</p>` : ''}
 <p class="mute">${agents.length} agents, ${active} active. Active agents are used on stories; inactive (draft) agents are listed but never run. Select an agent to see its role, its skills and its report.</p>
-<table><thead><tr><th>Agent</th><th>Status</th><th>Version</th><th>Projects</th><th>Skills</th><th>Runs</th><th>Success</th><th>Cost</th><th>Last run</th></tr></thead><tbody>${rows || '<tr><td colspan="9" class="mute">No agent packs found.</td></tr>'}</tbody></table></section>`,
+<table><thead><tr><th>Agent</th><th>Status</th><th>Version</th><th>Projects</th><th>Skills</th><th>Runs</th><th>Success</th><th>Cost</th><th>Last run</th></tr></thead><tbody>${rows || '<tr><td colspan="9" class="mute">No agent packs found.</td></tr>'}</tbody></table>`,
+    ) + extra,
   )
 }
 
-const skillBlock = (s: Skill, open = false) =>
+export const skillBlock = (s: Skill, open = false) =>
   `<details${open ? ' open' : ''}><summary>${escapeHtml(s.name)} <span class="mute">${escapeHtml(s.file)}</span>${s.missing ? ' <span class="pill off">file missing</span>' : ''}</summary><div class="doc">${escapeHtml(s.text || '(empty)')}</div></details>`
-
-export function agentDetailHtml(product: string, a: AgentDetail): string {
-  const r = a.report
-  const stat = (label: string, value: string) => `<div class="stat"><span class="mute">${label}</span><b>${value}</b></div>`
-  const tok = r.tokens
-  const uses = a.uses.length
-    ? a.uses
-        .map(
-          (u) =>
-            `<h3>${escapeHtml(u.project)} <span class="mute">${u.tiers.length ? `tier${u.tiers.length > 1 ? 's' : ''} ${escapeHtml(u.tiers.join(', '))}` : 'runs on every story'}</span></h3>` +
-            (u.skills.length ? u.skills.map((s) => skillBlock(s)).join('') : '<p class="mute">No project skills.</p>'),
-        )
-        .join('')
-    : '<p class="mute">No project uses this agent yet.</p>'
-  const recent = r.recent.length
-    ? `<table><thead><tr><th>When</th><th>Project</th><th>Story</th><th>Step</th><th>Status</th><th>Time</th><th>Cost</th></tr></thead><tbody>${r.recent
-        .map(
-          (x) =>
-            `<tr><td>${when(x.at)}</td><td>${escapeHtml(x.project)}</td><td>#${x.workItemId} ${escapeHtml(x.title)}</td><td><code>${escapeHtml(x.step)}</code></td><td>${statusPill(x.status)}${x.error ? `<div class="mute">${escapeHtml(x.error)}</div>` : ''}</td><td>${x.minutes === null ? '–' : `${x.minutes} min`}</td><td>${money(x.costUsd)}</td></tr>`,
-        )
-        .join('')}</tbody></table>`
-    : '<p class="mute">No runs yet.</p>'
-  return shell(
-    product,
-    `Agent: ${a.name}`,
-    `<section><h2>${escapeHtml(a.name)} ${pill(a)}</h2>
-<p>${escapeHtml(a.description)}</p>
-<table><tbody>
-<tr><th>Version</th><td>v${escapeHtml(a.version)} <span class="mute">· content fingerprint <code>${escapeHtml(a.fingerprint)}</code>, changed ${when(a.updatedAt)}</span></td></tr>
-<tr><th>Source</th><td>${escapeHtml(a.source)}</td></tr>
-<tr><th>Stacks</th><td>${escapeHtml(a.stacks.join(', '))}</td></tr>
-<tr><th>Model</th><td>${escapeHtml(r.models.length ? r.models.join(', ') : a.model)}</td></tr>
-<tr><th>Used by</th><td>${a.uses.length ? escapeHtml(a.uses.map((u) => u.project).join(', ')) : '–'}</td></tr>
-</tbody></table></section>
-<section><h2>Report</h2><div class="grid">
-${stat('Runs', String(r.runs))}${stat('Last 30 days', String(r.runs30d))}${stat('Stories', String(r.stories))}
-${stat('Success', r.successRate === null ? '–' : `${r.successRate}%`)}${stat('Blocked / failed', `${r.blocked} / ${r.failed}`)}${stat('Running now', String(r.running))}
-${stat('Total cost', money(r.costUsd))}${stat('Cost per run', money(r.avgCostUsd))}${stat('Time per run', r.avgMinutes === null ? '–' : `${r.avgMinutes} min`)}
-${stat('Tokens in / out', `${fmtTokens(tok.input + tok.cacheRead + tok.cacheWrite)} / ${fmtTokens(tok.output)}`)}${stat('Last run', r.last ? when(r.last.at) : '–')}
-</div>
-<h3>Recent runs</h3>${recent}</section>
-<section><h2>Role</h2><p class="mute">The agent's system prompt (<code>role.md</code>).</p>${skillBlock({ name: 'role.md', file: '', text: a.role })}</section>
-<section><h2>Skills</h2>
-<h3>Agent skills <span class="mute">given on every project</span></h3>${a.packSkills.length ? a.packSkills.map((s) => skillBlock(s)).join('') : '<p class="mute">None. This agent gets its stack details from each project\'s skills.</p>'}
-${uses}</section>`,
-  )
-}

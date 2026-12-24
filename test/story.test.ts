@@ -172,6 +172,45 @@ describe('story pipeline', () => {
     expect(await runStory({ project: t.project, config: t.config, workItemId: 77 }, t.deps)).toContain('nothing to do')
   })
 
+  it('adds a tier the architect asks for, hiring its agent, and builds it in the same story', async () => {
+    const based: { path: string; text: string; message: string }[] = []
+    const hires: unknown[] = []
+    const t = setup(async (i) => {
+      if (i.role === 'architect') {
+        mkdirSync(join(i.cwd, 'docs/contracts'), { recursive: true })
+        writeFileSync(join(i.cwd, 'docs/contracts/story-77.md'), CONTRACT.replace('## Assumptions', '### jobs\nAdd app/jobs/cleanup.js, run nightly.\n## Assumptions'))
+        return {
+          status: 'ready', summary: 'planned', filesChanged: [], costUsd: 0.4, turns: 4, subtype: 'success',
+          report: {
+            tiers: ['backend', 'jobs'],
+            newTiers: [
+              { id: 'jobs', role: 'jobs', agent: 'scheduled-jobs', paths: ['app/jobs/**'], dependsOn: ['db'], purpose: 'Nightly database cleanup' },
+              { id: 'ci', role: 'devops', paths: ['.github/workflows/**'] },
+            ],
+          },
+        }
+      }
+      return agent()(i)
+    })
+    t.deps.git.readAtRef = async () => YAML
+    t.deps.git.commitFileToBase = async (_d, _b, path, text, message) => (based.push({ path, text, message }), 'cfgsha')
+    t.deps.hire = async (r) => (hires.push(r), { name: r.name!, existing: false, commit: 'abc12345', costUsd: 0.3 })
+    const out = await runStory({ project: t.project, config: t.config, workItemId: 77 }, t.deps)
+    expect(out).toContain('merged (mergesha')
+    expect(hires).toEqual([{ role: 'jobs', framework: undefined, name: 'scheduled-jobs', purpose: 'Nightly database cleanup', tags: [], project: t.project.slug, projectName: 'YachtYo' }])
+    expect(based).toHaveLength(1)
+    expect(based[0]!.path).toBe('.agents/project.yaml')
+    expect(based[0]!.message).toBe('Agents: add tier jobs (scheduled-jobs) for story #77')
+    expect(based[0]!.text).toContain(YAML.split('commands:')[0])
+    expect(based[0]!.text).toContain('  - { id: jobs, agent: scheduled-jobs, paths: ["app/jobs/**"], skills: [], dependsOn: [db] }')
+    const built = calls.filter((c) => c.role !== 'architect' && c.role !== 'qa')
+    expect(built.map((c) => [c.role, c.paths])).toEqual([['backend', ['app/server/**']], ['scheduled-jobs', ['app/jobs/**']]])
+    const row = db.prepare('SELECT state FROM stories WHERE work_item_id = 77').get() as { state: string }
+    const s = JSON.parse(row.state) as { assumptions: string[]; costUsd: number }
+    expect(s.assumptions.join('\n')).toContain('Not added: new tier ci: path .github/workflows/** is agent config, CI or git')
+    expect(s.assumptions.join('\n')).toContain('New tier: jobs: hired scheduled-jobs')
+  })
+
   it('stops after the architect when dev & QA wait for Active, then builds once the story is Active', async () => {
     const t = setup(agent())
     registry.update('p-y', { triggers: JSON.stringify({ architect: { on: 'on-save' }, build: { on: 'on-active' } }) })

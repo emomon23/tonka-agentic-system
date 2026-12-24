@@ -13,6 +13,10 @@ export interface StepLog {
   error?: string
   // Agent steps: which agent pack ran, the model(s) used and the tokens.
   agent?: string
+  // The agent definition's version, and the federated repo commit it came from.
+  agentVersion?: string
+  agentCommit?: string
+  agentOverridden?: boolean
   model?: string
   tokens?: { input: number; output: number; cacheRead: number; cacheWrite: number }
 }

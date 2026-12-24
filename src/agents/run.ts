@@ -1,7 +1,8 @@
-import { appendFile, mkdir, readFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { rolePrompt } from './packs.js'
+import type { ResolvedAgent } from './federated.js'
 import { AGENT_HOME, isolation, shareWithAgents, spawnAgentProcess } from './isolation.js'
 import { readInside } from '../util/safefs.js'
 import { query, type HookCallback, type Options, type SDKMessage } from '@anthropic-ai/claude-agent-sdk'
@@ -21,6 +22,11 @@ export interface AgentRunInput {
   allowedPaths: string[] // globs relative to cwd; ['**'] = anywhere in the project
   agentDirs: string[] // agent pack search path (src/agents/packs.ts)
   skillFiles?: string[] // absolute paths, appended to the system prompt
+  // The agent's definition resolved from the federated repo (src/agents/federated.ts):
+  // used instead of looking the pack up in agentDirs.
+  definition?: ResolvedAgent
+  // The project's slug, for its overrides in the federated repo.
+  project?: string
   model: string
   apiKey: string
   budgetUsd: number
@@ -40,6 +46,8 @@ export interface AgentRunResult {
   models?: Record<string, { costUsd: number; input: number; output: number }>
   turns: number
   subtype: string
+  // Which definition ran (set by withFederatedAgents).
+  agent?: { name: string; version: string | null; commit: string | null; overridden: boolean; source: string }
   // The agent's full final JSON report (e.g. the architect's tiers and questions).
   report: Record<string, unknown>
 }
@@ -154,11 +162,13 @@ Use "blocked" only if you cannot complete the task (missing information, impossi
 // ---- runner --------------------------------------------------------------------
 
 export const runAgent: AgentRunner = async (input) => {
-  const role = rolePrompt(input.agentDirs, input.role)
+  const def = input.definition
+  const role = def ? { prompt: def.prompt, skillFiles: [] as string[] } : rolePrompt(input.agentDirs, input.role)
   // Pack skills are the engine's own files; project skills live in the agent-writable
   // folder, so they are read without following symlinks (an agent could link one to a
   // secret and get it put into its own prompt).
   const skills = await Promise.all([
+    ...(def ? def.skills.map((s) => Promise.resolve(s.text)) : []),
     ...role.skillFiles.filter((f) => existsSync(f)).map((f) => readFile(f, 'utf8')),
     ...(input.skillFiles ?? []).filter((f) => existsSync(f)).map((f) => readInside(input.cwd, relative(input.cwd, f)).catch(() => '')),
   ])
@@ -187,6 +197,11 @@ export const runAgent: AgentRunner = async (input) => {
   }
 
   await mkdir(join(input.transcriptFile, '..'), { recursive: true })
+  // The exact definition this run used, next to its transcript.
+  if (def) {
+    const head = `<!-- agent ${def.name} v${def.version ?? '?'} from ${def.source}${def.commit ? ` @ ${def.commit}` : ''}${def.overridden ? ' (project overrides)' : ''} -->\n`
+    await writeFile(input.transcriptFile.replace(/\.jsonl$/, '') + '.agent.md', head + append).catch(() => undefined)
+  }
   let finalText = ''
   let cost = 0
   let turns = 0
