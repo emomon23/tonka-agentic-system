@@ -31,7 +31,7 @@ import { PortalData } from './portal/data.js'
 import { registerPortal } from './portal/http.js'
 import { run, sh } from './util/exec.js'
 import { describeDemoPurge, purgeDemo, runningWork, type DemoPurgeDeps } from './demo/purge.js'
-import { loadPlaybooks } from './playbooks.js'
+import { createRunbooks } from './runbooks.js'
 import { setBrand } from './brand.js'
 import { agentDirs, federatedDir, isLive, loadConfig, stackDirs } from './config.js'
 import { loadStacks } from './toolchain/catalog.js'
@@ -257,6 +257,7 @@ async function main() {
       single: d && { sha: d.sha, url: d.url, at: d.at },
     }
   }
+  const runbooks = createRunbooks({ builtInDir: cfg.PLAYBOOKS_DIR, dir: cfg.RUNBOOKS_DIR ?? join(cfg.DATA_DIR, 'runbooks'), onError: (msg) => log.warn({ msg }, 'skipped a broken runbook') })
   const tools = new ConnectorTools({
     agents: hireWithNotice
       ? {
@@ -283,7 +284,7 @@ async function main() {
         log,
       })
     },
-    playbooks: () => loadPlaybooks(cfg.PLAYBOOKS_DIR, (msg) => log.warn({ msg }, 'skipped a broken playbook')),
+    playbooks: () => runbooks.playbooks(),
     demo: {
       running: (id) => runningWork(db, registry, id),
       describe: (t) => describeDemoPurge(t, demoDeps),
@@ -538,7 +539,7 @@ async function main() {
             remove: (id: string) => teamStore!.removeWorker(id),
           }
         : undefined
-      registerPortal(a, { store, tools, data: new PortalData(db, registry, ado, cfg.APPS_DOMAIN), registry, worker, log, baseUrl: cfg.PUBLIC_BASE_URL, adoOrg: cfg.ADO_ORG ?? '', providers, team: teamView, environments: environmentsOf, password: ownerPassword, projectRepo: createProjectRepoSettings(git, registry), host, appsDomain: cfg.APPS_DOMAIN, siteAccess: new SiteAccess(db), agents: { dirs: agentDirs(cfg), builtInDir: cfg.AGENTS_DIR, model: cfg.AGENT_MODEL, federatedDir: federated.dir, federated: () => federated.status(), assign: assignPlanner, hire: hireWithNotice, fed: federated.dir ? federated : undefined } })
+      registerPortal(a, { store, tools, data: new PortalData(db, registry, ado, cfg.APPS_DOMAIN), registry, worker, log, baseUrl: cfg.PUBLIC_BASE_URL, adoOrg: cfg.ADO_ORG ?? '', providers, team: teamView, environments: environmentsOf, password: ownerPassword, projectRepo: createProjectRepoSettings(git, registry), host, appsDomain: cfg.APPS_DOMAIN, siteAccess: new SiteAccess(db), runbooks, agents: { dirs: agentDirs(cfg), builtInDir: cfg.AGENTS_DIR, model: cfg.AGENT_MODEL, federatedDir: federated.dir, federated: () => federated.status(), assign: assignPlanner, hire: hireWithNotice, fed: federated.dir ? federated : undefined } })
       if (teamStore) {
         registerTeamApi(a, {
           store: teamStore,

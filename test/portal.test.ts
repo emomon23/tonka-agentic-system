@@ -15,6 +15,7 @@ import { Registry } from '../src/router/registry.js'
 import { SiteAccess } from '../src/hosting/siteAccess.js'
 import { fakeAdo, silentLog, story } from './helpers.js'
 import { textHash } from '../src/agents/edit.js'
+import { createRunbooks } from '../src/runbooks.js'
 
 const OWNER = 'jordan@example.com'
 const JESSY = 'jessy@client.example'
@@ -778,5 +779,37 @@ describe('the Access page', () => {
     expect((await t.app.inject({ url: '/api/state', headers: { cookie: wc } })).statusCode).toBe(401)
     expect((await post('/api/access/remove', { email: OWNER })).statusCode).toBe(400)
     expect((await post('/api/access/grant', { email: 'not-an-email', scope: 'all', access: 'read' })).statusCode).toBe(400)
+  })
+})
+
+describe('the Runbooks page', () => {
+  it('owner and admins create, edit and delete runbooks Claude sees through the connector', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'rbportal-'))
+    mkdirSync(join(root, 'builtin'))
+    writeFileSync(join(root, 'builtin', 'demo.md'), '---\nname: demo\ntitle: Build a demo\ndescription: A demo.\n---\nAsk <one> question.')
+    const runbooks = createRunbooks({ builtInDir: join(root, 'builtin'), dir: join(root, 'mine') })
+    const t = setup(undefined, undefined, BASE, { runbooks })
+    const cookie = t.cookieOf(await t.signIn(OWNER))
+    expect((await t.app.inject({ url: '/api/state', headers: { cookie } })).json().runbooks).toBe(true)
+    const page = (await t.app.inject({ url: '/runbooks', headers: { cookie } })).body
+    expect(page).toContain('Build a demo')
+    expect(page).toContain('Ask &lt;one&gt; question.')
+    expect(page).toContain('data-post="/api/runbooks"')
+    const post = (url: string, payload: object, c = cookie) => t.app.inject({ method: 'POST', url, headers: { cookie: c }, payload })
+    const made = await post('/api/runbooks', { baseHash: '', name: 'triage', title: 'Triage', description: 'Sort new stories.', roles: ['owner', 'member'], triggers: 'triage my stories\nsort stories', body: '# Triage' })
+    expect(made.json()).toEqual({ message: 'Created triage. Claude can use it now.', redirect: '/runbooks#rb-triage' })
+    expect(runbooks.get('triage')!.triggers).toEqual(['triage my stories', 'sort stories'])
+    expect(runbooks.playbooks().map((p) => p.name)).toEqual(['demo', 'triage'])
+    expect((await post('/api/runbooks', { baseHash: 'stale', name: 'triage', title: 'x', description: 'y', roles: ['owner'], triggers: '', body: 'z' })).statusCode).toBe(409)
+    expect((await post('/api/runbooks', { baseHash: '', name: 'Bad Name', title: 'x', description: 'y', roles: ['owner'], body: 'z' })).statusCode).toBe(400)
+    expect((await post('/api/runbooks/delete', { name: 'demo', baseHash: runbooks.get('demo')!.hash })).json().message).toMatch(/restore it below/)
+    expect((await t.app.inject({ url: '/runbooks', headers: { cookie } })).body).toContain('Deleted built-in runbooks')
+    expect((await post('/api/runbooks/restore', { name: 'demo' })).statusCode).toBe(200)
+
+    await t.tools.registerUser(OWNER, 'dev4@example.com', 'member')
+    const mc = t.cookieOf(await t.signIn('dev4@example.com'))
+    expect((await t.app.inject({ url: '/runbooks', headers: { cookie: mc } })).statusCode).toBe(403)
+    expect((await post('/api/runbooks/delete', { name: 'triage', baseHash: runbooks.get('triage')!.hash }, mc)).statusCode).toBe(403)
+    expect(runbooks.get('triage')).toBeTruthy()
   })
 })

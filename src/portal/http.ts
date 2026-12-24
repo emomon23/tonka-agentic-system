@@ -5,6 +5,8 @@ import { clientIp, loginCookie, page, SESSION_COOKIE, sessionCookie } from '../c
 import { authorizeUrl, type Provider, type ProviderConfig } from '../connector/oidc.js'
 import { ACCESS_LABEL, ACCESS_LEVELS, atLeast, noAccess, normEmail, PORTAL_CLIENT_ID, type Access, type ConnectorStore, type User } from '../connector/store.js'
 import { accessPageHtml } from './access.js'
+import { RunbookError, type Runbooks } from '../runbooks.js'
+import { runbooksPageHtml } from './runbooks.js'
 import { ToolError, type ConnectorTools, type Environments } from '../connector/tools.js'
 import { ARCHITECT_ON, BUILD_ON, type ArchitectOn, type BuildOn } from '../project/triggers.js'
 import type { Registry } from '../router/registry.js'
@@ -33,6 +35,8 @@ import { projectForHost, safeNext, SITE_COOKIE, SITE_SESSION_TTL_MS, TICKET_PATH
 // errors and deploys, and stop, rerun or pause work.
 
 export interface PortalDeps {
+  // Runbooks (connector playbooks) the owner and admins manage on /runbooks.
+  runbooks?: Runbooks
   store: ConnectorStore
   tools: ConnectorTools
   data: PortalData
@@ -258,6 +262,7 @@ export function registerPortal(app: FastifyInstance, d: PortalDeps): void {
       workers: u.role === 'client' ? undefined : d.worker?.status(),
       team: !!d.team,
       agents: !!d.agents && u.role !== 'client',
+      runbooks: !!d.runbooks,
       projects: d.data.projects(scope).map((p) => ({
         ...p,
         repoUrl: u.role === 'client' ? null : p.repoUrl,
@@ -500,6 +505,79 @@ export function registerPortal(app: FastifyInstance, d: PortalDeps): void {
     d.store.audit(u.email, 'remove_access', null, t)
     return { message: `${t} can no longer sign in to the dashboard or use the connector.` }
   })
+
+  // ---- Runbooks (connector playbooks): owner and admins ------------------------------------
+  const runbooks = d.runbooks
+  if (runbooks) {
+    const staff = (u: User) => u.role === 'owner' || u.role === 'admin'
+    app.get('/runbooks', async (req, reply) => {
+      const u = signedIn(req)
+      if (!u) return reply.redirect('/', 302)
+      if (!staff(u)) return html(reply, page('Runbooks', '<p>Only the owner and admins manage runbooks. <a href="/">Back to the dashboard</a></p>'), 403)
+      return html(reply, runbooksPageHtml(brand.product, { ...runbooks.list(), canEdit: true }))
+    })
+    const staffApi = async (req: FastifyRequest, reply: FastifyReply) => {
+      const u = await api(req, reply)
+      if (!u) return
+      if (!staff(u)) {
+        reply.code(403).send({ error: 'Only the owner and admins manage runbooks.' })
+        return
+      }
+      return u
+    }
+    const rbAct = (reply: FastifyReply, fn: () => { message: string; redirect?: string }) => {
+      try {
+        return fn()
+      } catch (err) {
+        if (err instanceof RunbookError) return reply.code(/changed by someone else/.test(err.message) ? 409 : 400).send({ error: err.message })
+        throw err
+      }
+    }
+    const str = (v: unknown, max = 200_000) => (typeof v === 'string' ? v.slice(0, max) : '')
+    app.post<{ Body: Record<string, unknown> }>('/api/runbooks', async (req, reply) => {
+      const u = await staffApi(req, reply)
+      if (!u) return
+      const b = req.body ?? {}
+      return rbAct(reply, () => {
+        const { runbook, created } = runbooks.save(
+          {
+            name: str(b.name, 100),
+            title: str(b.title, 500),
+            description: str(b.description, 2000),
+            roles: Array.isArray(b.roles) ? b.roles.filter((x): x is string => typeof x === 'string') : [],
+            triggers: str(b.triggers, 20_000).split('\n'),
+            body: str(b.body),
+          },
+          str(b.baseHash, 40),
+        )
+        d.store.audit(u.email, created ? 'create_runbook' : 'edit_runbook', null, runbook.name)
+        return { message: `${created ? 'Created' : 'Saved'} ${runbook.name}. Claude can use it now.`, redirect: `/runbooks#rb-${runbook.name}` }
+      })
+    })
+    app.post<{ Body: Record<string, unknown> }>('/api/runbooks/delete', async (req, reply) => {
+      const u = await staffApi(req, reply)
+      if (!u) return
+      const name = str(req.body?.name, 100)
+      return rbAct(reply, () => {
+        const r = runbooks.remove(name, str(req.body?.baseHash, 40))
+        d.store.audit(u.email, r === 'reset' ? 'reset_runbook' : 'delete_runbook', null, name)
+        return {
+          message: r === 'reset' ? `${name} is back to the built-in version.` : r === 'hidden' ? `Deleted the built-in ${name}; you can restore it below.` : `Deleted ${name}.`,
+          redirect: '/runbooks',
+        }
+      })
+    })
+    app.post<{ Body: Record<string, unknown> }>('/api/runbooks/restore', async (req, reply) => {
+      const u = await staffApi(req, reply)
+      if (!u) return
+      const name = str(req.body?.name, 100)
+      return rbAct(reply, () => {
+        runbooks.restore(name)
+        d.store.audit(u.email, 'restore_runbook', null, name)
+        return { message: `Restored ${name}.`, redirect: '/runbooks' }
+      })
+    })
+  }
 
   // ---- private sites (forwardAuth from Traefik; see src/hosting/siteAccess.ts) -----------
   const siteAccess = d.siteAccess

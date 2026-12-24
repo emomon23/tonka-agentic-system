@@ -46,7 +46,7 @@ node agentic.mjs setup
 
 - Each project has `.agents/project.yaml` in its repo: tiers, commands, hosting, merge mode. New projects get a starter; existing repos get an onboarding pull request.
 - Agent packs (`agents/<name>/`: role, skills, allowed paths) and stacks (`stacks/<id>.yaml`: detection, toolchain, images) are plain files. Add your own in your install folder's `agents/` and `stacks/`; `/new-agent` in Claude Code writes one for you.
-- Federated agents (global specialist agents in a private repo of yours, best-match assignment, hiring, editing on the dashboard) and dashboard access levels: [docs/AGENTS_AND_ACCESS.md](docs/AGENTS_AND_ACCESS.md).
+- Federated agents (global specialist agents in a private repo of yours, best-match assignment, hiring, editing on the dashboard), runbooks for the Claude connector, and dashboard access levels: [docs/AGENTS_AND_ACCESS.md](docs/AGENTS_AND_ACCESS.md).
 - Team mode: [docs/TEAM_MODE.md](docs/TEAM_MODE.md). Staging and production: [docs/STAGING.md](docs/STAGING.md).
 
 ## Develop

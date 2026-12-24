@@ -307,7 +307,7 @@ export function shell(product: string, title: string, body: string): string {
   summary { cursor:pointer; font-weight:600 } .doc { white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:.82rem; line-height:1.45; margin:.6rem 0 0; max-height: 36rem; overflow:auto; background:#fafbfc; padding:.75rem; border-radius:6px }
 </style></head>
 <body>
-<header><h1>${escapeHtml(title)}</h1><a href="/">← Dashboard</a>${title === 'Agents' || title === 'Access' ? '' : '<a href="/agents">← Agents</a>'}</header>
+<header><h1>${escapeHtml(title)}</h1><a href="/">← Dashboard</a>${title === 'Agents' || title === 'Access' || title === 'Runbooks' ? '' : '<a href="/agents">← Agents</a>'}</header>
 <main>${body}</main>
 <script>${CLIENT_JS}</script>
 </body></html>`
@@ -322,8 +322,9 @@ const CLIENT_JS = `(function () {
       .then(function (r) { return r.json().catch(function () { return {} }).then(function (j) { if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status)); return j }) })
   }
   function say(el, t) { var m = el && (el.querySelector('.msg') || (el.parentNode && el.parentNode.querySelector('.msg'))); if (m) m.textContent = t }
-  function done(b, f) { return function (j) { say(f || b, j.message || 'Done.'); setTimeout(function () { if (j.redirect) location.href = j.redirect; else location.reload() }, 900) } }
+  function done(b, f) { return function (j) { say(f || b, j.message || 'Done.'); setTimeout(function () { if (!j.redirect) return location.reload(); var u = new URL(j.redirect, location.href); if (u.pathname === location.pathname) { location.hash = u.hash; location.reload() } else location.href = j.redirect }, 900) } }
   function fail(b, f) { return function (err) { say(f || b, err.message); if (b) { b.disabled = false; if (b.dataset.label) { b.textContent = b.dataset.label; delete b.dataset.armed } } } }
+  if (location.hash.length > 1) { var h = document.getElementById(decodeURIComponent(location.hash.slice(1))); if (h && h.tagName === 'DETAILS') { h.open = true; h.scrollIntoView() } }
   document.addEventListener('click', function (e) {
     var t = e.target.closest('[data-toggle]')
     if (t) { e.preventDefault(); var el = document.getElementById(t.dataset.toggle); if (el) { el.hidden = !el.hidden; var ta = el.querySelector('textarea,input[type=text]'); if (!el.hidden && ta) ta.focus() } return }

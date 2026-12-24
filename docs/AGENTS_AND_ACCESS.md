@@ -1,4 +1,4 @@
-# Agents and access
+# Agents, runbooks and access
 
 ## Federated agents (optional)
 
@@ -40,6 +40,16 @@ The **Agents** page (owner and admins edit; team members read) lists every agent
 - **Assign the best agents** links each project to a page of the agents assigned to it, with their skills.
 
 Every edit is in the audit log.
+
+## Runbooks
+
+Runbooks are scripted conversations Claude follows when someone uses the connector (the connector calls them playbooks: `list_playbooks`, `get_playbook`, and prompts in Claude's attach menu). The **Runbooks** page (`/runbooks`, owner and admins; link next to Agents) lists them and lets you:
+
+- **create** one: a name, title, a one-sentence description (Claude uses it to choose the runbook), who can use it (owner, admins, team members, clients), the phrases that start it, and the instructions in markdown;
+- **edit** and **save** it (if someone saved it since you opened the page, you reload first);
+- **delete** it (click twice).
+
+Built-in runbooks (`playbooks/` in the image, such as `demo`) can be edited too: that saves your own version, and **Reset to built-in** undoes it. Deleting a built-in hides it, and it can be restored from the same page. Your runbooks are kept in `RUNBOOKS_DIR` (default `DATA_DIR/runbooks`), so upgrades keep them. Changes reach Claude on its next request. Every change is in the audit log.
 
 ## Access
 

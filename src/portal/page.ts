@@ -110,6 +110,7 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
   <span id="live" class="muted"></span>
   <span class="sp"></span>
   <a id="agentslink" href="/agents" hidden style="margin-right:.75rem">Agents</a>
+  <a id="runbookslink" href="/runbooks" hidden style="margin-right:.75rem">Runbooks</a>
   <a id="teamlink" href="/team" hidden style="margin-right:.75rem">Team</a>
   <a id="accesslink" href="/access" hidden style="margin-right:.75rem">Access</a>
   <span class="me" id="me"></span>
@@ -257,6 +258,7 @@ details pre{white-space:pre-wrap;font:12px/1.45 ui-monospace,SFMono-Regular,Menl
     $('teamlink').hidden = !(state.team && admin);
     $('agentslink').hidden = !state.agents;
     $('accesslink').hidden = state.me.role !== 'owner';
+    $('runbookslink').hidden = !(state.runbooks && admin);
     var sel = $('fproject'), cur = sel.value;
     sel.innerHTML = '<option value="">All projects</option>' + state.projects.map(function (p) { return '<option value="' + esc(p.id) + '">' + esc(p.name) + '</option>' }).join('');
     sel.value = cur;

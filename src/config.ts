@@ -113,6 +113,9 @@ const schema = z.object({
   AGENT_HIRING: z.enum(['on', 'off']).default('on'),
   HIRE_BUDGET_USD: z.coerce.number().positive().default(2),
   PLAYBOOKS_DIR: z.string().default('./playbooks'),
+  // Runbooks made or edited on the dashboard (default: DATA_DIR/runbooks); they replace a
+  // built-in one with the same name.
+  RUNBOOKS_DIR: z.string().optional(),
   // Apps are served at <slug>.<APPS_DOMAIN>.
   APPS_DOMAIN: z.string().min(1).default('localhost'),
   HOST_RUNNER_URL: z.string().default('http://host-runner:4000'),
